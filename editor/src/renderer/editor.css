@@ -1,7 +1,7 @@
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 /* Desktop shell */
-:root {
+:root, .theme-preview {
   color-scheme: dark;
   --bg-dark: #111419;
   --bg-panel: #191d24;
@@ -17,11 +17,11 @@
   --success: #61d7ac;
   --warning: #e6b966;
 }
-:root[data-editor-theme="graphite"] {
+:root[data-editor-theme="graphite"], .theme-preview[data-editor-theme="graphite"] {
   --bg-dark: #141413; --bg-panel: #1e1e1d; --bg-input: #30302e;
   --border: #383835; --text-muted: #b8b6b1; --accent: #ffab62; --accent-hover: #ffc38e;
 }
-:root[data-editor-theme="ocean"] {
+:root[data-editor-theme="ocean"], .theme-preview[data-editor-theme="ocean"] {
   --bg-dark: #081720; --bg-panel: #0d232e; --bg-input: #173543;
   --border: #244553; --text-muted: #a1bcca; --accent: #61d6f5; --accent-hover: #8ae3fc;
 }
@@ -135,7 +135,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 .editor-center { grid-area: center; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .editor-viewport { flex: 1; position: relative; overflow: hidden; min-height: 0; }
 .editor-tab-panel { flex: 1; min-height: 0; min-width: 0; overflow: auto; }
-.workspace-settings .editor-tab-panel > div { max-width: 980px; margin-inline: auto; }
 .resize-handle { height: 4px; cursor: ns-resize; background: var(--border); }
 .resize-handle-h { width: 5px; position: absolute; inset-block: 0; z-index: 4; cursor: ew-resize; }
 .editor-left .resize-handle-h { right: -2px; }

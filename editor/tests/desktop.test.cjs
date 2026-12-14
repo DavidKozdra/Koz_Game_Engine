@@ -54,6 +54,21 @@ test('Electron saves web packages and builds a standalone desktop game', { timeo
     await page.locator('.library-detail audio').waitFor();
   });
 
+  await t.test('Settings keeps the native export target available', async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('searchbox', { name: 'Search settings' }).fill('electron');
+    await page.getByRole('button', { name: 'Build targets' }).click();
+    await page.getByRole('switch', { name: 'Electron desktop app' }).waitFor();
+    const target = page.getByLabel('Default target');
+    await target.selectOption('html-zip');
+    await target.selectOption('electron-exe');
+    await page.getByRole('button', { name: 'Export project' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Export Project' });
+    assert.equal(await dialog.getByLabel('Target').inputValue(), 'electron-exe');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+  });
+
   // Only replace the OS save picker. The real preload, IPC, filesystem and
   // electron-builder all participate, including in an installed editor.
   const saveTo = filePath => editor.evaluate(({ dialog }, destination) => {

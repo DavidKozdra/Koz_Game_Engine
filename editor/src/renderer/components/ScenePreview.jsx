@@ -91,8 +91,12 @@ function drawOverview(canvas, scene, project, images, assets) {
   }
 }
 
-function ScenePreview({ scene, project, compact = false }) {
+function ScenePreview({ scene, project, compact = false, resolution }) {
   const canvas = useRef(null);
+  // The display preview follows the logical canvas, even for portrait games.
+  const scale = resolution && 720 / Math.max(resolution.width, resolution.height);
+  const width = resolution ? Math.max(1, Math.round(resolution.width * scale)) : compact ? 192 : 720;
+  const height = resolution ? Math.max(1, Math.round(resolution.height * scale)) : compact ? 108 : 405;
   useEffect(() => {
     const node = canvas.current;
     const assets = new Map((project.assets || []).map(asset => [asset.id, asset]));
@@ -130,8 +134,8 @@ function ScenePreview({ scene, project, compact = false }) {
       cancelAnimationFrame(frame);
       for (const img of images.values()) img.onload = null;
     };
-  }, [project, scene, compact]);
-  return <canvas className="scene-preview" aria-hidden="true" ref={canvas} width={compact ? 192 : 720} height={compact ? 108 : 405} />;
+  }, [project, scene, width, height]);
+  return <canvas className="scene-preview" aria-hidden="true" ref={canvas} width={width} height={height} />;
 }
 
 export default memo(ScenePreview);

@@ -26,7 +26,9 @@ async function layout(page) {
   const overflow = await page.evaluate(() => {
     const selectors = ['.editor-layout', '.editor-toolbar', '.editor-center', '.library-header',
       '.library-bar', '.library-main', '.library-scroll', '.library-detail', '.hierarchy-tree',
-      '.inspector-scroll', '.editor-dialog', '.editor-statusbar', '.project-hub', '.world-toolbar'];
+      '.inspector-scroll', '.editor-dialog', '.editor-statusbar', '.project-hub', '.world-toolbar',
+      '.settings-workspace', '.settings-sidebar', '.settings-scroll', '.settings-page', '.setting-row',
+      '.canvas-controls', '.window-preview', '.settings-mobile-bar', '.plugin-row'];
     return [...document.querySelectorAll(selectors.join(','))]
       .filter(node => node.scrollWidth > node.clientWidth + 2).map(node => node.className);
   });
@@ -355,11 +357,148 @@ test('edit projects in the browser', { timeout: 125000 }, async t => {
     assert(!after.scenes.some(s => s.objects.some(o => o.variantId === prefab.variants[0].id)));
   });
 
+  await t.test('Settings navigation, device previews and display preferences', async t => {
+    const { page, button, click, save } = await open(t);
+    const toggle = name => page.getByRole('switch', { name, exact: true });
+    await click('Settings');
+    const nav = page.getByRole('navigation', { name: 'Settings sections' });
+    assert.equal(await nav.getByRole('button').count(), 7);
+    assert.equal(await button('Display').getAttribute('aria-current'), 'page');
+    await capture(page, 'settings');
+    await button('Display').press('ArrowDown');
+    assert.equal(await page.locator('nav :focus').textContent(), 'Scripting');
+    await page.keyboard.press('Enter');
+    await toggle('JavaScript').waitFor();
+    const search = page.getByRole('searchbox', { name: 'Search settings' });
+    await search.fill('missing result');
+    await page.getByText('No matching settings').waitFor();
+    await search.press('Escape');
+    assert.equal(await nav.getByRole('button').count(), 7);
+    await search.fill('fullscreen');
+    assert.equal(await nav.getByRole('button').count(), 1);
+    await search.press('Enter');
+    await click('Phone');
+    const frame = await page.locator('.preview-window').boundingBox();
+    const stage = () => page.locator('.preview-stage').boundingBox();
+    assert((await stage()).height < frame.height && frame.height > frame.width);
+    assert(await button('Undo').isDisabled(), 'preview and navigation should not edit the project');
+    await click('Fill');
+    const crop = await stage();
+    assert(crop.width > frame.width && Math.abs(crop.height - frame.height) < 1);
+    assert(Math.abs(crop.x + crop.width / 2 - frame.x - frame.width / 2) < 1);
+    await click('Stretch');
+    assert(Math.abs((await stage()).width - frame.width) < 1);
+    await click('Native');
+    assert(Math.abs((await stage()).width / frame.width - 960 / 390) < .01);
+    await click('720p');
+    await click('Swap width and height');
+    const width = page.getByLabel('Width', { exact: true });
+    assert.equal(await width.inputValue(), '720');
+    await width.fill('800');
+    await page.getByLabel('Background color', { exact: true }).fill('192fad');
+    await toggle('Allow fullscreen').click();
+    assert(await toggle('Show fullscreen button').isDisabled());
+    const saved = await save();
+    assert.deepEqual(saved.meta.resolution, { width: 800, height: 1280 });
+    assert.deepEqual(saved.meta.display, {
+      scaleMode: 'native', backgroundColor: '#192fad', allowFullscreen: false, showFullscreenButton: false,
+    });
+    await page.reload();
+    await click('Open ' + project.meta.name);
+    await click('Settings');
+    assert.equal(await width.inputValue(), '800');
+    assert.equal(await button('Native').getAttribute('aria-pressed'), 'true');
+    assert(await toggle('Show fullscreen button').isDisabled());
+    await toggle('Allow fullscreen').click();
+    await toggle('Show fullscreen button').check();
+    assert((await save()).meta.display.showFullscreenButton);
+  });
+
+  await t.test('Preferences, plugin management, project data and compact settings drawer', async t => {
+    const { page, button, click, save } = await open(t);
+    const toggle = name => page.getByRole('switch', { name, exact: true });
+    await click('Settings');
+    await click('Scripting');
+    assert(await toggle('JavaScript').isDisabled());
+    await toggle('Lua').check();
+    await toggle('Auto-save scripts').uncheck();
+    await toggle('Format on save').check();
+    await click('External editor');
+    await page.getByLabel('Preferred editor').selectOption('cursor');
+    await page.getByLabel('Editor command').fill('my-editor');
+    const args = page.getByLabel('Editor arguments');
+    await args.pressSequentially('--file "a b"');
+    await args.press('Control+s');
+    await page.getByText('Project saved', { exact: true }).waitFor();
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('koz-editor:browser-projects:content:sample')));
+    assert(saved.scripting.engines.lua);
+    assert.deepEqual(saved.settings, { ...project.settings, preferredEditor: 'cursor', editorCommand: 'my-editor',
+      editorArgs: ['--file', 'a b'], autoSaveScripts: false, formatOnSave: true });
+    await click('Build targets');
+    const target = page.getByLabel('Default target');
+    assert.equal(await target.locator('option[value="electron-exe"]').count(), 0);
+    await target.selectOption('pwa');
+    await toggle('Progressive web app').check();
+    await click('Export project');
+    assert.equal(await page.getByLabel('Target', { exact: true }).inputValue(), 'pwa');
+    await page.keyboard.press('Escape');
+    await click('Appearance');
+    await click('Graphite');
+    await click('Undo');
+    assert.equal(await button('Slate').getAttribute('aria-pressed'), 'true');
+    await click('Redo');
+    await page.locator('html[data-editor-theme="graphite"]').waitFor();
+    await capture(page, 'settings-appearance');
+    await click('Plugins');
+    await page.getByLabel('New plugin name').fill('Lighting');
+    await click('Add plugin');
+    await page.getByLabel('Version').fill('2.0');
+    await toggle('Enable Lighting').uncheck();
+    await click('Delete Lighting');
+    await click('Cancel');
+    const configured = await save();
+    assert.equal(configured.plugins[0].version, '2.0');
+    assert.equal(configured.plugins[0].enabled, false);
+    assert.equal(configured.editorTheme, 'graphite');
+    assert.equal(configured.build.target, 'pwa');
+    assert(configured.build.targets.pwa);
+    await click('Delete Lighting');
+    await click('Delete');
+    await page.getByText('No plugins in this project').waitFor();
+    await click('Project data');
+    await click('Delete project data');
+    assert.equal(await page.locator('dialog :focus').innerText(), 'Cancel');
+    await page.keyboard.press('Escape');
+    assert.equal((await save()).assets.length, project.assets.length);
+    await click('Delete project data');
+    await click('Delete data');
+    const cleared = await save();
+    assert.equal(cleared.assets.length + cleared.scripts.length, 0);
+    assert(cleared.scenes.every(scene => scene.objects.every(object => object.type === 'camera')));
+    await click('Undo');
+    assert.equal((await save()).assets.length, project.assets.length);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await click('Open settings menu');
+    const drawer = page.getByRole('dialog', { name: 'Settings' });
+    await capture(page, 'settings-drawer');
+    await drawer.getByRole('searchbox').fill('theme');
+    await button('Appearance', drawer).click();
+    assert.equal(await drawer.count(), 0);
+    await click('Assets');
+    await click('Settings');
+    assert.equal(await button('Graphite').getAttribute('aria-pressed'), 'true');
+    for (const name of ['Plugins', 'External editor', 'Scripting', 'Project data', 'Build targets', 'Display']) {
+      await click('Open settings menu');
+      await button(name, drawer).click();
+      await layout(page);
+    }
+  });
+
   await t.test('Layouts keep navigation and actions reachable', async t => {
     const { page, click } = await open(t);
     for (const [width, height] of [[1440, 900], [1024, 720], [820, 680], [600, 790], [390, 844]]) {
       await page.setViewportSize({ width, height });
-      for (const tab of ['World', 'Scenes', 'Assets']) {
+      for (const tab of ['World', 'Scenes', 'Assets', 'Settings']) {
         await click(tab);
         await layout(page);
         if (width !== 1024) await capture(page, tab.toLowerCase() + '-' + width);

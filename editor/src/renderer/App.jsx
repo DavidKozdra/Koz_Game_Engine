@@ -6,6 +6,7 @@ import WorldTools from './components/WorldTools.jsx';
 import Inspector from './components/Inspector.jsx';
 import ScriptEditor from './components/ScriptEditor.jsx';
 import SystemsTab from './components/SystemsTab.jsx';
+import Settings from './components/Settings.jsx';
 import SceneBrowser, { SceneSwitcher } from './components/SceneBrowser.jsx';
 import ConsolePanel from './components/Console.jsx';
 import { usePlayMode } from './components/PlayMode.jsx';
@@ -41,6 +42,7 @@ import template2dClicker from '../../../projects/template-2d-clicker/project.jso
 import template3dFpsShell from '../../../projects/template-3d-fps-shell/project.json';
 import './editor.css';
 import './library.css';
+import './settings.css';
 
 // ---- Project helpers ----
 const PROJECT_TEMPLATE_SOURCES = {
@@ -1716,13 +1718,13 @@ def on_update(self, engine, dt):
   useEffect(() => {
     function handleKey(e) {
       if (e.defaultPrevented || showExportModal || showProjectSelector || document.querySelector('[role="dialog"]')) return;
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
-      if (e.target.closest('.cm-editor, .popover-panel')) return;
       const mod = e.ctrlKey || e.metaKey;
+      const saveShortcut = mod && e.key.toLowerCase() === 's';
+      if (e.target.matches('input, select, textarea') && !(mainTab === 'settings' && saveShortcut)) return;
+      if (e.target.closest('.cm-editor, .popover-panel')) return;
       if (!isPlaying && mod && e.key === 'z') { e.preventDefault(); handleUndo(); }
       if (!isPlaying && mod && e.key === 'y') { e.preventDefault(); handleRedo(); }
-      if (mod && e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveAs(); }
-      if (mod && e.key === 's') { e.preventDefault(); handleSave(); }
+      if (saveShortcut) { e.preventDefault(); if (e.shiftKey) handleSaveAs(); else handleSave(); }
       if (!isPlaying && mainTab === 'world' && mod && e.key === 'd') { e.preventDefault(); if (editorState.selectedObjectId) handleDuplicateObject(editorState.selectedObjectId); }
       if (e.key === 'F5') { e.preventDefault(); handlePlayToggle(); }
       if (isPlaying && playDisplay.allowFullscreen !== false && (e.key === 'F11' || (e.altKey && e.key === 'Enter'))) {
@@ -1938,17 +1940,20 @@ def on_update(self, engine, dt):
                 onPatchProject={handlePatchProject} onSelectScene={handleSelectScene} onOpenScene={openScene}
                 onSetStartScene={activeSceneId => handlePatchProject({ activeSceneId })} />
             )}
-            {(mainTab === 'assets' || mainTab === 'settings') && (
-              <div className="editor-tab-panel" key={mainTab}>
+            {mainTab === 'settings' && (
+              <Settings project={project} scene={resolveScene(project, editorState.sceneId)}
+                nativeExport={typeof rendererApi?.exportBuild === 'function'}
+                onPatchProject={handlePatchProject} onClearSelection={() => handleSelectObject(null)} />
+            )}
+            {mainTab === 'assets' && (
+              <div className="editor-tab-panel">
                 <SystemsTab
-                  mode={mainTab}
                   project={project}
                   selectedObjectId={editorState.selectedObjectId}
                   selectedSceneId={editorState.sceneId}
                   onPatchProject={handlePatchProject}
                   onPlaceImage={placeImage}
                   onOpenScene={openScene}
-                  onSelectObject={handleSelectObject}
                   onEditPrefabSource={handleEditPrefabSource}
                   onCreatePrefabFromObject={handleCreatePrefabFromObject}
                   onSavePrefabVariantFromObject={handleSavePrefabVariantFromObject}

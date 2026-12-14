@@ -33,6 +33,8 @@ Use `npm run vite-only` for the browser editor and open the local URL it prints.
 - **World** has a scene switcher above the hierarchy. Search by scene name and press Enter to open the first match. Use the Inspector to assign images, ordered frames, audio, and scene references.
 - **Scenes** shows static maps without running project scripts. Click to inspect, double-click to open, and drag to reorder. **Set as start scene** controls where Play and exported games start.
 - **Assets** accepts dropped files or a selection from **Import files**. Select an asset to see its details and jump to an object that uses it. Choose **Slice** to turn a sprite sheet into frames.
+- **Settings** groups project and editor preferences in the sidebar. Type a setting such as `fullscreen` or `theme` and press Enter to open the first matching section. In a narrow window, use the **Settings** button above the page to open the sidebar.
+- In **Display**, use the desktop, tablet and phone buttons to preview the current scene at different window sizes. These previews use a static map and leave the project unchanged. Resolution, fit mode, theme and other edits are saved with the project using Ctrl+S or Cmd+S.
 - **Play** or F5 runs the project. Stop to return to the selected scene. Open **Console** from the bottom bar to see logs.
 
 ## Verify changes

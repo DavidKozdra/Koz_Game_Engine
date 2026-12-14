@@ -8,6 +8,20 @@ function glyph(name) {
       return <><rect x="2" y="2" width="5" height="5" rx="1" /><rect x="9" y="2" width="5" height="5" rx="1" /><rect x="2" y="9" width="5" height="5" rx="1" /><rect x="9" y="9" width="5" height="5" rx="1" /></>;
     case 'settings':
       return <><path d="M2 4h3m3 0h6M2 12h6m3 0h3" /><circle cx="6.5" cy="4" r="1.5" /><circle cx="9.5" cy="12" r="1.5" /></>;
+    case 'display':
+      return <><rect x="1.5" y="2" width="13" height="9" rx="1.5" /><path d="M8 11v3M5 14h6" /></>;
+    case 'tablet':
+      return <><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" /><path d="M12 7.5v1" /></>;
+    case 'phone':
+      return <><rect x="4" y="1" width="8" height="14" rx="1.5" /><path d="M7 12.5h2" /></>;
+    case 'palette':
+      return <><path d="M7.8 1.5a6.5 6.5 0 1 0 0 13c2.7 0-.5-3.1 1.4-4.1 1.4-.8 5.3.9 5.3-3 0-3.3-3-5.9-6.7-5.9Z" /><path d="M4.2 8h.1m1.4-3h.1m3-.7h.1m2.5 2h.1" strokeWidth="2" /></>;
+    case 'plug':
+      return <path d="M5 2v3m6-3v3M3 5h10M4 5v2a4 4 0 0 0 8 0V5m-4 6v3" />;
+    case 'database':
+      return <><ellipse cx="8" cy="4" rx="5.5" ry="2.5" /><path d="M2.5 4v8a5.5 2.5 0 0 0 11 0V4M2.5 8a5.5 2.5 0 0 0 11 0" /></>;
+    case 'swap':
+      return <path d="M2 5h12l-3-3m3 9H2l3 3" />;
     case 'scripts':
       return <path d="m5 4-4 4 4 4m6-8 4 4-4 4m-2-10L7 14" />;
     case 'search':
