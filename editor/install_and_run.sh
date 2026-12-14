@@ -1,18 +1,34 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Run the latest editor build, or a game AppImage passed as the first argument.
+# Extract privately so FUSE isn't required and a previous build can't be reused.
+set -euo pipefail
 
-APPIMAGE="./dist/Koz Engine-0.1.0.AppImage"
-
-if [ ! -f "$APPIMAGE" ]; then
-    echo "AppImage not found: $APPIMAGE"
+if [[ $# -gt 0 ]]; then
+  image=$1
+  shift
+else
+  editor_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+  image=''
+  for candidate in "$editor_dir"/dist/*.AppImage; do
+    if [[ -f "$candidate" && ( -z "$image" || "$candidate" -nt "$image" ) ]]; then
+      image=$candidate
+    fi
+  done
+  if [[ -z "$image" ]]; then
+    echo 'Build the editor with npm run build:electron in editor/ or pass a game .AppImage path.' >&2
     exit 1
+  fi
 fi
 
-chmod +x "$APPIMAGE"
-
-if [ ! -d "squashfs-root" ]; then
-    echo "Extracting AppImage..."
-    ./"$APPIMAGE" --appimage-extract
+if [[ ! -f "$image" || "$image" != *.AppImage ]]; then
+  printf 'Expected an AppImage file, got %s\n' "$image" >&2
+  exit 1
 fi
-
-echo "Running Koz Engine..."
-cd squashfs-root && ./koz-engine-editor
+image=$(realpath -- "$image")
+[[ -x "$image" ]] || chmod u+x -- "$image"
+work=$(mktemp -d -t koz-appimage-XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+printf 'Opening %s…\n' "$image"
+(cd "$work" && "$image" --appimage-extract >/dev/null)
+export APPIMAGE="$image" APPDIR="$work/squashfs-root"
+"$APPDIR/AppRun" "$@"

@@ -1,7 +1,7 @@
-import { compileGameScript, createAnimator } from './runtimeShared.mjs';
+import { compileGameScript, createAnimator, createKozUIManager, readGameState } from './runtimeShared.mjs';
 import tailwindBrowserJs from '@tailwindcss/browser?raw';
 
-function exportRuntimeMain(compileGameScript, createAnimator) {
+function exportRuntimeMain(compileGameScript, createAnimator, createKozUIManager, readGameState) {
   var PLAY_RENDER_MODE_WEBGL_3D = 'webgl-3d';
   var CELL_SIZE = 24;
   var PLAY_OBJECT_CULL_MARGIN = CELL_SIZE * 4;
@@ -630,16 +630,6 @@ function exportRuntimeMain(compileGameScript, createAnimator) {
     });
   }
 
-  function readGameState() {
-    var gsm = window.gameStateManager;
-    if (!gsm) return null;
-    if (typeof gsm.getState === 'function') return gsm.getState();
-    if (gsm.currentState !== undefined) return gsm.currentState;
-    if (gsm.state !== undefined) return gsm.state;
-    if (gsm.current !== undefined) return gsm.current;
-    return null;
-  }
-
   function clearActiveCss() {
     activeCssNodes.forEach(function(node) {
       if (node && node.parentNode) node.parentNode.removeChild(node);
@@ -909,117 +899,6 @@ function exportRuntimeMain(compileGameScript, createAnimator) {
       }
     }
     return { x: desiredX, y: desiredY };
-  }
-
-  function createUiManager(root) {
-    var screens = new Map();
-    var layers = new Map();
-
-    function ensureLayer(id, order) {
-      var key = id || 'default';
-      if (layers.has(key)) return layers.get(key);
-      var layer = document.createElement('div');
-      layer.style.position = 'absolute';
-      layer.style.inset = '0';
-      layer.style.zIndex = String(Number.isFinite(order) ? order : 0);
-      layer.style.pointerEvents = 'none';
-      root.appendChild(layer);
-      layers.set(key, layer);
-      return layer;
-    }
-
-    function toNode(node) {
-      return node && node.elt ? node.elt : node;
-    }
-
-    function shouldShow(def, context) {
-      if (Array.isArray(def.validScenes) && def.validScenes.length) {
-        var okScene = def.validScenes.some(function(sceneName) {
-          return sceneName === context.sceneId || sceneName === context.sceneName;
-        });
-        if (!okScene) return false;
-      }
-      if (Array.isArray(def.validStates) && def.validStates.length) {
-        if (def.validStates.indexOf(context.gameState) === -1) return false;
-      }
-      if (typeof def.isVisible === 'function') {
-        try { return !!def.isVisible(context); } catch (_err) { return false; }
-      }
-      return true;
-    }
-
-    var api = {
-      registerScreen: function(id, def) {
-        if (!id) return api;
-        var old = screens.get(id);
-        if (old && old.container && old.container.parentElement) old.container.parentElement.removeChild(old.container);
-        screens.set(id, { id: id, def: def || {}, container: null, visible: false, hideTimer: null });
-        return api;
-      },
-      scheduleFadeHide: function(id, delay) {
-        var rec = screens.get(id);
-        if (!rec || !rec.container) return;
-        if (rec.hideTimer) clearTimeout(rec.hideTimer);
-        rec.hideTimer = setTimeout(function() {
-          if (!rec.visible && rec.container) rec.container.style.display = 'none';
-        }, Math.max(0, delay || 0));
-      },
-      updateAll: function(context) {
-        screens.forEach(function(rec) {
-          var def = rec.def || {};
-          if (!rec.container && typeof def.create === 'function') {
-            try {
-              var node = toNode(def.create(context));
-              if (!node) node = document.createElement('div');
-              if (!node.id) node.id = rec.id;
-              node.style.display = 'none';
-              node.style.pointerEvents = node.style.pointerEvents || 'auto';
-              ensureLayer(def.layer || 'default', def.layerOrder || 0).appendChild(node);
-              rec.container = node;
-            } catch (_err) {}
-          }
-          var visible = shouldShow(def, context);
-          if (visible) {
-            if (rec.container) rec.container.style.display = '';
-            if (!rec.visible && typeof def.show === 'function') {
-              try { def.show.call(rec, context); } catch (_err2) {}
-            }
-            rec.visible = true;
-            if (typeof def.update === 'function') {
-              try { def.update.call(rec, context); } catch (_err3) {}
-            }
-          } else {
-            if (rec.visible && typeof def.hide === 'function') {
-              try { def.hide.call(rec, context); } catch (_err4) {}
-            } else if (rec.container) {
-              rec.container.style.display = 'none';
-            }
-            rec.visible = false;
-          }
-        });
-      },
-      clear: function() {
-        if (document.activeElement && document.activeElement !== document.body) {
-          document.activeElement.blur();
-        }
-        screens.forEach(function(screen) {
-          if (screen.hideTimer) clearTimeout(screen.hideTimer);
-          if (screen.container && screen.container.parentElement) {
-            screen.container.parentElement.removeChild(screen.container);
-          }
-        });
-        screens.clear();
-        layers.forEach(function(layer) {
-          if (layer.parentElement) layer.parentElement.removeChild(layer);
-        });
-        layers.clear();
-      },
-      destroy: function() {
-        api.clear();
-      },
-    };
-
-    return api;
   }
 
   function clamp01(value) {
@@ -2266,19 +2145,25 @@ function exportRuntimeMain(compileGameScript, createAnimator) {
     var cols = Number.isFinite(world.cols) ? world.cols : ((grid[0] && grid[0].length) || 0);
     var offsetX = Number.isFinite(world.offsetX) ? world.offsetX : 0;
     var offsetY = Number.isFinite(world.offsetY) ? world.offsetY : 0;
-    var cellLayers = ((project.layers && project.layers.cells) || [])
+    var layers = (project.layers && project.layers.cells) || [];
+    var baseLayer = layers.length ? layers[0].id : null;
+    var cellLayers = layers
       .filter(function(layer) { return layer.visible !== false; })
       .sort(function(a, b) { return (a.order || 0) - (b.order || 0); });
-    if (!cellLayers.length) cellLayers = [{ id: null }];
+    if (!layers.length) cellLayers = [{ id: null }];
+    var minX = Math.max(0, Math.floor(drawViewX / CELL_SIZE) - offsetX - 1);
+    var minY = Math.max(0, Math.floor(drawViewY / CELL_SIZE) - offsetY - 1);
+    var maxX = Math.min(cols, Math.ceil((drawViewX + canvas2d.width) / CELL_SIZE) - offsetX + 1);
+    var maxY = Math.min(rows, Math.ceil((drawViewY + canvas2d.height) / CELL_SIZE) - offsetY + 1);
 
     for (var layerIndex = 0; layerIndex < cellLayers.length; layerIndex += 1) {
       var layer = cellLayers[layerIndex];
-      for (var y = 0; y < rows; y += 1) {
-        for (var x = 0; x < cols; x += 1) {
+      for (var y = minY; y < maxY; y += 1) {
+        for (var x = minX; x < maxX; x += 1) {
           var cell = grid[y] && grid[y][x];
           var type = resolveCellType(cell);
           if (!type || type.id === 'empty') continue;
-          var typeLayer = type.layerId || null;
+          var typeLayer = type.layerId || baseLayer;
           if (layer.id !== typeLayer) continue;
           var px = (x + offsetX) * CELL_SIZE - drawViewX;
           var py = (y + offsetY) * CELL_SIZE - drawViewY;
@@ -2542,7 +2427,14 @@ function exportRuntimeMain(compileGameScript, createAnimator) {
     if (!tailwindActive && twRe.test(String(cssScripts[id].source || ''))) tailwindActive = true;
   });
 
-  uiManager = createUiManager(uiRoot);
+  uiManager = createKozUIManager({
+    rootRef: { current: uiRoot },
+    onLog: function(entry) { console.error(entry.message); },
+    getContext: function() {
+      var scene = resolveRuntimeScene(activeSceneId);
+      return { elapsed: elapsed, sceneId: scene.id, sceneName: scene.name, gameState: readGameState() };
+    },
+  });
   audioSystem = createAudioSystem(assetById, gameObjects);
   storageApi = createStorageApi(project);
   particleSystem = createParticleSystem();
@@ -2941,7 +2833,7 @@ export async function buildExportHtml(project, projectJson, target, options = {}
   const fullscreenButton = display.allowFullscreen && display.showFullscreenButton
     ? '<button id="fullscreen-toggle" type="button">Fullscreen</button>'
     : '';
-  const runtimeSource = `(${exportRuntimeMain.toString()})(${compileGameScript.toString()}, ${createAnimator.toString()});`;
+  const runtimeSource = `(${exportRuntimeMain.toString()})(${compileGameScript.toString()}, ${createAnimator.toString()}, ${createKozUIManager.toString()}, ${readGameState.toString()});`;
   const pwaHead = target === 'pwa'
     ? '<link rel="manifest" href="./manifest.json" /><meta name="theme-color" content="#0b1220" /><link rel="apple-touch-icon" href="./icon-192.png" />'
     : '';
@@ -2973,6 +2865,7 @@ export async function buildExportHtml(project, projectJson, target, options = {}
     canvas { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: ${display.backgroundColor}; image-rendering: pixelated; display: block; }
     #game-3d { display: none; image-rendering: auto; }
     #ui-root { position: absolute; inset: 0; pointer-events: none; }
+    #ui-root, #ui-root * { box-sizing: border-box; }
     #fullscreen-toggle {
       position: absolute;
       top: 12px;
