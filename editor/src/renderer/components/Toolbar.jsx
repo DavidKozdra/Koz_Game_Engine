@@ -142,7 +142,7 @@ export default function Toolbar({ project, editorState, isPlaying, onToolChange,
       <div style={{ flex: 1 }} />
 
       <div className="toolbar-group">
-        <button className="btn btn-sm" onClick={onExport} title="Export standalone HTML" aria-label="Export standalone HTML"><Icon name="export" />Export</button>
+        <button className="btn btn-sm" onClick={onExport} title="Export project" aria-label="Export project"><Icon name="export" />Export</button>
       </div>
     </div>
   );

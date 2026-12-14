@@ -140,6 +140,7 @@ vite.config.ts.timestamp-*
 
 # Electron build outputs
 editor/dist/
+editor/dist-desktop/
 editor/build/
 editor/squashfs-root/
 editor/linux-unpacked/

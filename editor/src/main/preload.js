@@ -1,7 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 // Expose safe APIs here
 contextBridge.exposeInMainWorld('api', {
+  platform: process.platform,
   exportBuild: (payload) => ipcRenderer.invoke('export:build', payload),
+  loadProjectAsset: (projectPath, src) => ipcRenderer.invoke('export:asset', { projectPath, src }),
   listProjects: () => ipcRenderer.invoke('projects:list'),
   openProjectDialog: () => ipcRenderer.invoke('projects:openDialog'),
   loadProject: (projectPath) => ipcRenderer.invoke('projects:load', { projectPath }),

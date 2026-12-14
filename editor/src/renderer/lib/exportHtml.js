@@ -1,6 +1,7 @@
+import { compileGameScript, createAnimator } from './runtimeShared.mjs';
 import tailwindBrowserJs from '@tailwindcss/browser?raw';
 
-function exportRuntimeMain() {
+function exportRuntimeMain(compileGameScript, createAnimator) {
   var PLAY_RENDER_MODE_WEBGL_3D = 'webgl-3d';
   var CELL_SIZE = 24;
   var PLAY_OBJECT_CULL_MARGIN = CELL_SIZE * 4;
@@ -102,7 +103,7 @@ function exportRuntimeMain() {
   var world = {};
   var gameObjects = [];
   var cameraConfig = project.camera || {};
-  var animClips = Array.isArray(project.animations) ? project.animations : [];
+  var animator = createAnimator(gameObjects, Array.isArray(project.animations) ? project.animations : []);
   var scripts = {};
   var cssScripts = {};
   var activeCssNodes = new Map();
@@ -349,7 +350,7 @@ function exportRuntimeMain() {
     var cached = scriptFactoryCache.get(script.id);
     var factory;
     if (cached && cached.source === source && cached.language === language) return cached.factory;
-    factory = new Function('return (function(self, props, console, keyIsDown, LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW, SPACE){' + source + '; return { onInit: typeof onInit === "function" ? onInit : null, onUpdate: typeof onUpdate === "function" ? onUpdate : null }; })')();
+    factory = compileGameScript(source);
     scriptFactoryCache.set(script.id, { source: source, language: language, factory: factory });
     return factory;
   }
@@ -704,22 +705,6 @@ function exportRuntimeMain() {
       images.set(src, img);
     }
     return images.get(src);
-  }
-
-  function sampleTrack(track, time) {
-    var keyframes = track && track.keyframes;
-    if (!keyframes || keyframes.length === 0) return 0;
-    if (keyframes.length === 1) return keyframes[0].value;
-    if (time <= keyframes[0].time) return keyframes[0].value;
-    if (time >= keyframes[keyframes.length - 1].time) return keyframes[keyframes.length - 1].value;
-    for (var i = 0; i < keyframes.length - 1; i += 1) {
-      if (time >= keyframes[i].time && time <= keyframes[i + 1].time) {
-        var range = keyframes[i + 1].time - keyframes[i].time;
-        var t = range > 0 ? (time - keyframes[i].time) / range : 0;
-        return keyframes[i].value + (keyframes[i + 1].value - keyframes[i].value) * t;
-      }
-    }
-    return keyframes[keyframes.length - 1].value;
   }
 
   function resolveWorldMetrics(sourceWorld, cellSize) {
@@ -2370,9 +2355,13 @@ function exportRuntimeMain() {
       var width = baseWidth * scaleX;
       var height = baseHeight * scaleY;
       var frameIds = Array.isArray(sprite.frameAssetIds) ? sprite.frameAssetIds : [];
-      var frameId = frameIds.length > 0
-        ? frameIds[Math.floor(elapsed * (sprite.fps || 8)) % frameIds.length]
-        : sprite.assetId;
+      var frameId = sprite.assetId;
+      if (frameIds.length) {
+        var frameIndex = typeof obj._frameIndex === 'number'
+          ? Math.min(obj._frameIndex, frameIds.length - 1)
+          : Math.floor(elapsed * (sprite.fps || 8)) % frameIds.length;
+        frameId = frameIds[frameIndex];
+      }
       var asset = frameId ? assetById.get(frameId) : null;
       var sourceAsset = asset && asset.sourceAssetId ? assetById.get(asset.sourceAssetId) : null;
       var src = (sourceAsset && (sourceAsset.previewUrl || sourceAsset.url || sourceAsset.src))
@@ -2382,6 +2371,7 @@ function exportRuntimeMain() {
       ctx2d.save();
       ctx2d.translate(Math.round(obj.x - drawViewX + width * 0.5), Math.round(obj.y - drawViewY + height * 0.5));
       ctx2d.rotate((rotation * Math.PI) / 180);
+      ctx2d.scale(scaleX, scaleY);
 
       if (src) {
         if (!images.has(src)) {
@@ -2413,7 +2403,7 @@ function exportRuntimeMain() {
     var renderView = getRenderView();
     ctx2d.imageSmoothingEnabled = false;
     ctx2d.clearRect(0, 0, canvas2d.width, canvas2d.height);
-    ctx2d.fillStyle = '#0b1220';
+    ctx2d.fillStyle = window.__KOZ_DISPLAY__.backgroundColor;
     ctx2d.fillRect(0, 0, canvas2d.width, canvas2d.height);
     drawWorld(renderView.x, renderView.y);
     drawWorldElements(renderView.x, renderView.y);
@@ -2421,10 +2411,6 @@ function exportRuntimeMain() {
     if (particleSystem) particleSystem.renderWorld(ctx2d, renderView.x, renderView.y);
     renderFrame2DLighting();
     if (particleSystem) particleSystem.renderScreen(ctx2d);
-    ctx2d.fillStyle = '#e2e8f0';
-    ctx2d.font = '11px sans-serif';
-    ctx2d.textAlign = 'left';
-    ctx2d.fillText('EXPORT | ' + elapsed.toFixed(1) + 's', 8, 16);
   }
 
   function renderFrame() {
@@ -2499,6 +2485,7 @@ function exportRuntimeMain() {
     project.objects = nextScene.objects || project.objects;
     world = clone(nextScene.world || project.world || {});
     gameObjects.splice(0, gameObjects.length, ...((nextScene.objects || project.objects || []).map(buildRuntimeObject)));
+    animator.reset();
     rebuildObjectSpatialIndex(objectSpatialIndex, gameObjects);
     sceneLighting = resolveLightingSettings(nextScene);
     scriptInstances = [];
@@ -2569,6 +2556,7 @@ function exportRuntimeMain() {
     storage: storageApi,
     save: storageApi,
     particles: particleSystem.api,
+    animator: animator.api,
     renderer3d: renderer3dController,
     sceneManager: null,
     lightingManager: null,
@@ -2721,18 +2709,7 @@ function exportRuntimeMain() {
     }
     engine.sceneId = activeSceneId;
 
-    for (var clipIndex = 0; clipIndex < animClips.length; clipIndex += 1) {
-      var clip = animClips[clipIndex];
-      if (!clip || !Array.isArray(clip.tracks)) continue;
-      var duration = clip.duration || 1;
-      var time = clip.loop ? (elapsed % duration) : Math.min(elapsed, duration);
-      for (var trackIndex = 0; trackIndex < clip.tracks.length; trackIndex += 1) {
-        var track = clip.tracks[trackIndex];
-        var targetObject = gameObjects.find(function(obj) { return obj.id === track.targetObjectId; });
-        if (!targetObject || !track.keyframes || track.keyframes.length === 0) continue;
-        targetObject[track.property] = sampleTrack(track, time);
-      }
-    }
+    animator.update(dt, elapsed);
 
     engine.world = createWorldApi();
     if (engine.world) {
@@ -2916,35 +2893,43 @@ function normalizeExportDisplay(display) {
     scaleMode: normalizedScaleMode,
     allowFullscreen,
     showFullscreenButton: allowFullscreen && source.showFullscreenButton !== false,
-    backgroundColor: typeof source.backgroundColor === 'string' && source.backgroundColor.trim()
+    backgroundColor: typeof source.backgroundColor === 'string' && /^[#a-z0-9(),.% +/-]+$/i.test(source.backgroundColor.trim())
       ? source.backgroundColor.trim()
       : '#0b1220',
   };
 }
 
 export async function buildExportHtml(project, projectJson, target, options = {}) {
-  // Pre-transpile TypeScript scripts to JavaScript before embedding
-  let finalProjectJson = projectJson;
-  const hasTS = (project.scripts || []).some(s => s && s.language === 'typescript');
+  // Keep editable sources in project.json and compile a separate runtime copy.
+  const exportProject = JSON.parse(projectJson);
+  const scripts = exportProject.scripts || [];
+  const hasTS = scripts.some(s => s && s.language === 'typescript');
   if (hasTS) {
     const { transform: sucraseTransform } = await import('sucrase');
-    const exportProject = JSON.parse(projectJson);
-    (exportProject.scripts || []).forEach(s => {
+    scripts.forEach(s => {
       if (!s || s.language !== 'typescript') return;
       try {
         s.source = sucraseTransform(s.source || '', { transforms: ['typescript'] }).code;
         s.language = 'javascript';
       } catch (e) {
-        // Leave source as-is; runtime will throw a meaningful error
+        throw new Error(`Cannot compile TypeScript "${s.name || s.id}": ${e.message}`);
       }
     });
-    finalProjectJson = JSON.stringify(exportProject);
   }
-  const safeJson = finalProjectJson
+  for (const script of scripts) {
+    if (!script || !['javascript', 'ui'].includes(script.language || 'javascript')) continue;
+    try {
+      compileGameScript(script.source || '');
+    } catch (error) {
+      throw new Error(`Cannot compile "${script.name || script.id}": ${error.message}`);
+    }
+  }
+  const safeJson = JSON.stringify(exportProject, null, options.minify ? 0 : 2)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026');
-  const title = (project && project.meta && project.meta.name) || 'Koz Game';
+  const title = String(project.meta?.name || 'Koz Game')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const resolution = normalizeExportResolution(project && project.meta ? project.meta.resolution : null);
   const display = normalizeExportDisplay(project && project.meta ? project.meta.display : null);
   const width = resolution.width;
@@ -2956,7 +2941,19 @@ export async function buildExportHtml(project, projectJson, target, options = {}
   const fullscreenButton = display.allowFullscreen && display.showFullscreenButton
     ? '<button id="fullscreen-toggle" type="button">Fullscreen</button>'
     : '';
-  const runtimeSource = `(${exportRuntimeMain.toString()})();`;
+  const runtimeSource = `(${exportRuntimeMain.toString()})(${compileGameScript.toString()}, ${createAnimator.toString()});`;
+  const pwaHead = target === 'pwa'
+    ? '<link rel="manifest" href="./manifest.json" /><meta name="theme-color" content="#0b1220" /><link rel="apple-touch-icon" href="./icon-192.png" />'
+    : '';
+  const serviceWorker = target === 'pwa' && options.pwaOfflineCache !== false
+    ? `<script>
+      if (location.protocol !== 'file:' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').catch(function(error) {
+          console.warn('Offline cache unavailable', error);
+        });
+      }
+    </script>`
+    : '';
   const twRe = /@apply\s|@tailwind\s|@import\s+["']tailwindcss["']|@theme\s/;
   const projectNeedsTailwind = (project.scripts || []).some(s => s && s.language === 'css' && twRe.test(s.source || ''));
   const tailwindScript = projectNeedsTailwind
@@ -2967,6 +2964,7 @@ export async function buildExportHtml(project, projectJson, target, options = {}
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${pwaHead}
   <title>${title}</title>
   <style>
     html, body { margin: 0; width: 100%; height: 100%; background: ${display.backgroundColor}; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
@@ -2999,7 +2997,8 @@ export async function buildExportHtml(project, projectJson, target, options = {}
       <div id="ui-root"></div>
     </div>
   </div>
-  <script>window.__KOZ_PROJECT__=${safeJson};</script>
+  <script id="koz-project" type="application/json">${safeJson}</script>
+  <script>window.__KOZ_PROJECT__=JSON.parse(document.getElementById('koz-project').textContent);</script>
   <script>
     window.__KOZ_DISPLAY__=${safeDisplayJson};
     (function() {
@@ -3075,8 +3074,12 @@ export async function buildExportHtml(project, projectJson, target, options = {}
     })();
   </script>
   ${tailwindScript}<script>${runtimeSource}</script>
+  ${serviceWorker}
 </body>
 </html>`;
-  if (options && options.minify) return html.replace(/\n\s*/g, '');
+  // Vite already minifies the production runtime. Preserve script text exactly:
+  // line comments, ASI and multiline strings all depend on line boundaries.
+  if (options.minify) return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>|\n[ \t]*/gi,
+    (part) => part.startsWith('<') ? part : '');
   return html;
 }

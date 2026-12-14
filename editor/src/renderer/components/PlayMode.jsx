@@ -1,3 +1,4 @@
+import { compileGameScript, createAnimator } from '../lib/runtimeShared.mjs';
 import React, { useRef, useEffect, useCallback } from 'react';
 import { getCellType, normalizeCellTypeId } from '../state/projectModel.js';
 import { buildWorldSparseIndex, queryWorldSparseIndex } from '../lib/worldSparseIndex.js';
@@ -341,7 +342,7 @@ export function usePlayMode(project, onLog) {
       const cached = scriptFactoryCache.get(script.id);
       if (cached && cached.source === source && cached.language === language) return cached.factory;
       const jsSource = language === 'typescript' ? transpileTS(source) : source;
-      const factory = new Function('return (function(self, props, console, keyIsDown, LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW, SPACE) { ' + jsSource + ' return { onInit: typeof onInit==="function"?onInit:null, onUpdate: typeof onUpdate==="function"?onUpdate:null }; })')();
+      const factory = compileGameScript(jsSource);
       scriptFactoryCache.set(script.id, { source, language, factory });
       return factory;
     };
@@ -359,7 +360,6 @@ export function usePlayMode(project, onLog) {
       gameObjects: [],
       assetById,
       scriptInstances: [],
-      animClips,
       keys: keysRef.current,
       cameraConfig: snapshot.camera || {},
       viewX: 0,
@@ -368,8 +368,6 @@ export function usePlayMode(project, onLog) {
       objectSpatialIndex: createObjectSpatialIndex(),
       objectLayerOrder: buildPlayObjectLayerOrder(snapshot),
       cssStyleElements,
-      _animStates: new Map(),
-      _clipIndex: new Map((animClips || []).map((c) => [c.id, c])),
       lightingCanvas: null,
       lightingCtx: null,
       _debug: {
@@ -443,77 +441,7 @@ export function usePlayMode(project, onLog) {
       }
       return runtimeState.sceneLighting;
     };
-    const createPlayAnimatorApi = (rs) => {
-      const resolveId = (t) => !t ? null : typeof t === 'string' ? t : t.id || null;
-      const findObj = (id) => id ? rs.gameObjects.find((o) => o.id === id) || null : null;
-      const ensureState = (id) => {
-        let s = rs._animStates.get(id);
-        if (!s) { s = { clipId: null, localTime: 0, speed: 1, playing: false, paused: false }; rs._animStates.set(id, s); }
-        return s;
-      };
-      return {
-        play(target, clipId) {
-          const id = resolveId(target);
-          if (!id) return false;
-          const clip = rs._clipIndex.get(clipId);
-          if (!clip) return false;
-          const s = ensureState(id);
-          s.clipId = clipId; s.localTime = 0; s.playing = true; s.paused = false;
-          return true;
-        },
-        stop(target) {
-          const id = resolveId(target);
-          const s = id && rs._animStates.get(id);
-          if (s) { s.playing = false; s.paused = false; s.localTime = 0; }
-        },
-        pause(target) {
-          const id = resolveId(target);
-          const s = id && rs._animStates.get(id);
-          if (s && s.playing) s.paused = true;
-        },
-        resume(target) {
-          const id = resolveId(target);
-          const s = id && rs._animStates.get(id);
-          if (s && s.paused) s.paused = false;
-        },
-        setSpeed(target, speed) {
-          const id = resolveId(target);
-          if (!id) return;
-          ensureState(id).speed = Number.isFinite(speed) ? speed : 1;
-        },
-        isPlaying(target) {
-          const id = resolveId(target);
-          const s = id && rs._animStates.get(id);
-          return !!(s && s.playing && !s.paused);
-        },
-        getClipId(target) {
-          const id = resolveId(target);
-          const s = id && rs._animStates.get(id);
-          return s ? s.clipId : null;
-        },
-        setFrame(target, index) {
-          const obj = findObj(resolveId(target));
-          if (obj) obj._frameIndex = Math.max(0, Math.floor(Number(index) || 0));
-        },
-        getFrame(target) {
-          const obj = findObj(resolveId(target));
-          return obj && typeof obj._frameIndex === 'number' ? obj._frameIndex : 0;
-        },
-        getFrameCount(target) {
-          const obj = findObj(resolveId(target));
-          if (!obj) return 0;
-          const sprite = obj.components && obj.components.Sprite;
-          const ids = sprite && Array.isArray(sprite.frameAssetIds) ? sprite.frameAssetIds : [];
-          return ids.length > 0 ? ids.length : (sprite && sprite.assetId ? 1 : 0);
-        },
-        setFPS(target, fps) {
-          const obj = findObj(resolveId(target));
-          if (!obj) return;
-          const sprite = obj.components && obj.components.Sprite;
-          if (sprite) sprite.fps = Number.isFinite(fps) ? fps : 8;
-        },
-      };
-    };
+    state.animator = createAnimator(state.gameObjects, animClips);
     const createEngineForState = (runtimeState) => {
       const engine = {
         gameObjects: runtimeState.gameObjects,
@@ -537,7 +465,7 @@ export function usePlayMode(project, onLog) {
           width: canvasRef.current ? canvasRef.current.width : 960,
           height: canvasRef.current ? canvasRef.current.height : 540,
         },
-        animator: createPlayAnimatorApi(runtimeState),
+        animator: runtimeState.animator.api,
       };
       const worldMetrics = resolveWorldMetrics(runtimeState.world, CELL_SIZE);
       if (worldMetrics) engine.world = createPlayWorldApi(runtimeState.projectSnapshot || {}, runtimeState, worldMetrics);
@@ -573,15 +501,8 @@ export function usePlayMode(project, onLog) {
       runtimeState.sceneLighting = resolvePlayLightingSettings(runtimeState, nextScene);
       runtimeState.scriptInstances = [];
       runtimeState.pendingSceneId = null;
-      runtimeState._animStates.clear();
-      runtimeState._clipIndex = new Map((animClips || []).map((c) => [c.id, c]));
+      runtimeState.animator.reset();
       if (runtimeState.particleSystem) runtimeState.particleSystem.clear();
-      runtimeState.gameObjects.forEach((obj) => {
-        const anim = obj.components && obj.components.Animator;
-        if (anim && anim.clipId && runtimeState._clipIndex.has(anim.clipId)) {
-          runtimeState._animStates.set(obj.id, { clipId: anim.clipId, localTime: 0, speed: 1, playing: !!anim.autoplay, paused: false });
-        }
-      });
       if (runtimeState.audioSystem && runtimeState.audioSystem.api) runtimeState.audioSystem.api.stopAll();
       clearSceneCss();
       if (runtimeState.uiManager && typeof runtimeState.uiManager.clear === 'function') runtimeState.uiManager.clear();
@@ -867,38 +788,7 @@ export function usePlayMode(project, onLog) {
         state.hydrateScene(state.pendingSceneId, true);
       }
 
-      // Evaluate per-object animations (driven by Animator component / engine.animator.play)
-      state._animStates.forEach((animState, objId) => {
-        if (!animState.playing || animState.paused) return;
-        animState.localTime += dt * animState.speed;
-        const clip = state._clipIndex.get(animState.clipId);
-        if (!clip || !clip.tracks) return;
-        const dur = clip.duration || 1;
-        if (clip.loop) {
-          animState.localTime = animState.localTime % dur;
-        } else if (animState.localTime >= dur) {
-          animState.localTime = dur;
-          animState.playing = false;
-        }
-        clip.tracks.forEach(track => {
-          if (track.targetObjectId !== objId) return;
-          const obj = state.gameObjects.find(o => o.id === objId);
-          if (!obj || !track.keyframes || track.keyframes.length === 0) return;
-          obj[track.property] = sampleTrack(track, animState.localTime);
-        });
-      });
-      // Evaluate unbound clips (tracks targeting objects without an anim state)
-      state.animClips.forEach(clip => {
-        if (!clip.tracks) return;
-        const dur = clip.duration || 1;
-        const t = clip.loop ? (state.elapsed % dur) : Math.min(state.elapsed, dur);
-        clip.tracks.forEach(track => {
-          if (state._animStates.has(track.targetObjectId)) return;
-          const obj = state.gameObjects.find(o => o.id === track.targetObjectId);
-          if (!obj || !track.keyframes || track.keyframes.length === 0) return;
-          obj[track.property] = sampleTrack(track, t);
-        });
-      });
+      state.animator.update(dt, state.elapsed);
 
       // Engine API
       let runtimeScene = resolveRuntimeScene(state);
@@ -1166,6 +1056,7 @@ export function usePlayMode(project, onLog) {
       ctx.save();
       ctx.translate(Math.round(obj.x + w / 2), Math.round(obj.y + h / 2));
       ctx.rotate((rotation * Math.PI) / 180);
+      ctx.scale(scaleX, scaleY);
       
       if (src) {
         if (!imageCacheRef.current.has(src)) {
@@ -3116,22 +3007,6 @@ function resolveRuntimeScene(state) {
   }
   const id = sm.activeSceneId || sm.currentSceneId || fallbackId;
   return { id, name: resolveSceneName(state && state.projectSnapshot, id) };
-}
-
-function sampleTrack(track, time) {
-  const kfs = track.keyframes;
-  if (!kfs || kfs.length === 0) return 0;
-  if (kfs.length === 1) return kfs[0].value;
-  if (time <= kfs[0].time) return kfs[0].value;
-  if (time >= kfs[kfs.length - 1].time) return kfs[kfs.length - 1].value;
-  for (let i = 0; i < kfs.length - 1; i++) {
-    if (time >= kfs[i].time && time <= kfs[i + 1].time) {
-      const range = kfs[i + 1].time - kfs[i].time;
-      const t = range > 0 ? (time - kfs[i].time) / range : 0;
-      return kfs[i].value + (kfs[i + 1].value - kfs[i].value) * t;
-    }
-  }
-  return kfs[kfs.length - 1].value;
 }
 
 function resolveWorldMetrics(world, cellSize = CELL_SIZE) {

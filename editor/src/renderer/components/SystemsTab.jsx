@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import AssetsSceneBrowser from './AssetsSceneBrowser.jsx';
+import { getDefaultExportTarget, getExportTargetOptions } from '../lib/exportTargets.js';
 import {
   buildDisplayStageLayout,
   createPrefabFromObject,
@@ -113,6 +114,7 @@ export default function SystemsTab({
   const [pluginName, setPluginName] = useState('');
 
   const objects = project.objects || [];
+  const nativeExport = typeof window.api?.exportBuild === 'function';
   const selectedObject = useMemo(() => objects.find((o) => o.id === selectedObjectId) || null, [objects, selectedObjectId]);
 
   function patch(patchData) {
@@ -548,16 +550,15 @@ export default function SystemsTab({
           <h3>Build Targets</h3>
           <div className="field">
             <label>Active</label>
-            <select value={project.build.target || 'html-zip'} onChange={(e) => patch({ build: { ...project.build, target: e.target.value } })}>
-              <option value="electron-exe">Electron EXE</option>
-              <option value="pwa">PWA</option>
-              <option value="html-zip">HTML/ZIP</option>
-              <option value="tarball">Tarball</option>
+            <select value={getDefaultExportTarget(project.build.target, nativeExport)} onChange={(e) => patch({ build: { ...project.build, target: e.target.value } })}>
+              {getExportTargetOptions(nativeExport).map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
             </select>
           </div>
           <div className="field">
-            <label>Electron EXE</label>
-            <input type="checkbox" checked={!!project.build.targets.electronExe} onChange={(e) => updateBuildTarget('electronExe', e.target.checked)} />
+            {nativeExport && <>
+              <label>Desktop</label>
+              <input type="checkbox" checked={!!project.build.targets.electronExe} onChange={(e) => updateBuildTarget('electronExe', e.target.checked)} />
+            </>}
             <label>PWA</label>
             <input type="checkbox" checked={!!project.build.targets.pwa} onChange={(e) => updateBuildTarget('pwa', e.target.checked)} />
             <label>HTML/ZIP</label>

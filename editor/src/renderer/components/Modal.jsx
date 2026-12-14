@@ -10,26 +10,27 @@ export default function Modal({
   minWidth = 340,
   showHeader = true,
   resizable = true,
+  dismissible = true,
 }) {
   const backdropRef = useRef(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !dismissible) return;
     const handler = (e) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [open, onClose]);
+  }, [open, dismissible, onClose]);
 
   if (!open) return null;
   const resolvedMaxWidth = typeof maxWidth === 'number' ? `${maxWidth}px` : maxWidth;
   const resolvedMinWidth = typeof minWidth === 'number' ? `${minWidth}px` : minWidth;
 
   return (
-    <div ref={backdropRef} onClick={(e) => { if (e.target === backdropRef.current) onClose(); }} style={{
+    <div ref={backdropRef} onClick={(e) => { if (dismissible && e.target === backdropRef.current) onClose(); }} style={{
       position: 'fixed', inset: 0, zIndex: 9999,
       background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center',
     }}>
-      <div style={{
+      <div role="dialog" aria-modal="true" aria-label={title} style={{
         background: 'var(--bg-panel)', border: '1px solid var(--border)', borderRadius: 8,
         width: `min(${resolvedMaxWidth}, 92vw)`,
         minWidth: `min(${resolvedMinWidth}, 92vw)`,
@@ -45,7 +46,7 @@ export default function Modal({
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
           }}>
             <span style={{ fontWeight: 600, fontSize: 13 }}>{title}</span>
-            <button onClick={onClose} aria-label="Close dialog" style={{
+            <button onClick={onClose} disabled={!dismissible} aria-label="Close dialog" style={{
               background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 16, lineHeight: 1,
             }}><Icon name="close" size={16} /></button>
           </div>

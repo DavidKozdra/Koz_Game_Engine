@@ -17,7 +17,8 @@ function packageSlug(name) {
 function normalizeVersion(value) {
   if (typeof value !== 'string') return '1.0.0';
   const match = value.trim().match(/^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/);
-  return match ? `${match[1]}.${match[2]}.${match[3]}` : '1.0.0';
+  if (!match || !match.slice(1).every(part => Number.isSafeInteger(Number(part)))) return '1.0.0';
+  return match.slice(1).map(Number).join('.');
 }
 
 function getProjectVersion(projectJson) {
@@ -45,7 +46,7 @@ function createWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       devTools: false,
       spellcheck: false,
     },
@@ -53,6 +54,8 @@ function createWindow() {
 
   Menu.setApplicationMenu(null);
   win.removeMenu();
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.loadFile(path.join(__dirname, 'index.html'));
 }
 
@@ -79,14 +82,17 @@ function createDesktopPackageJson(payload, options = {}) {
     productName,
     asar: true,
     npmRebuild: false,
+    linux: { category: 'Game', maintainer: 'Koz Engine' },
     files: ['main.js', 'index.html', 'project.json'],
   };
+  if (options.electronVersion) build.electronVersion = options.electronVersion;
+  if (options.electronDist) build.electronDist = options.electronDist;
 
   if (includeIcon) {
     build.files.push('build/**/*');
     build.directories = { buildResources: 'build' };
     build.win = { icon: 'build/icon.png' };
-    build.linux = { icon: 'build/icon.png' };
+    build.linux.icon = 'build/icon.png';
     build.mac = { icon: 'build/icon.png' };
   }
 
@@ -97,6 +103,8 @@ function createDesktopPackageJson(payload, options = {}) {
     private: true,
     main: 'main.js',
     description: 'Koz Engine exported desktop runtime',
+    author: 'Koz Engine',
+    homepage: 'https://github.com/DavidKozdra/Koz_Engine_boilerPlate',
     build,
   };
 
@@ -111,6 +119,7 @@ async function createDesktopExportApp(appDir, payload, options = {}) {
   const includeIcon = !!(options.iconSourcePath && fs.existsSync(options.iconSourcePath));
   const pkg = createDesktopPackageJson(payload, {
     electronVersion: options.electronVersion,
+    electronDist: options.electronDist,
     includeIcon,
   });
 

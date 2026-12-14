@@ -106,6 +106,7 @@ function formatScriptSource(source, language) {
 export default function ScriptEditor({
   project,
   onUpdateScript,
+  onScriptSaved,
   onAddScript,
   onDeleteScript,
   selectedId: externalSelectedId,
@@ -154,7 +155,9 @@ export default function ScriptEditor({
         if (finalContent !== content) {
           onUpdateScript(script.id, { source: finalContent });
         }
-        await window.api.saveScript(projectPath, script.filePath, finalContent);
+        const result = await window.api.saveScript(projectPath, script.filePath, finalContent);
+        if (!result?.ok) throw new Error(result?.error || 'Could not save script');
+        onScriptSaved?.(script.id, finalContent);
         setLastSaved(new Date());
       } catch (err) {
         console.error('Failed to save script to file:', err);
@@ -162,7 +165,7 @@ export default function ScriptEditor({
         setIsSaving(false);
       }
     }, 500);
-  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript]);
+  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript, onScriptSaved]);
 
   // Immediate save (for focus loss)
   const immediateSaveToFile = useCallback(async (script, content) => {
@@ -179,14 +182,16 @@ export default function ScriptEditor({
       if (finalContent !== content) {
         onUpdateScript(script.id, { source: finalContent });
       }
-      await window.api.saveScript(projectPath, script.filePath, finalContent);
+      const result = await window.api.saveScript(projectPath, script.filePath, finalContent);
+      if (!result?.ok) throw new Error(result?.error || 'Could not save script');
+      onScriptSaved?.(script.id, finalContent);
       setLastSaved(new Date());
     } catch (err) {
       console.error('Failed to save script to file:', err);
     } finally {
       setIsSaving(false);
     }
-  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript]);
+  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript, onScriptSaved]);
 
   // Open script in external editor
   const handleOpenInEditor = useCallback(async () => {

@@ -286,6 +286,19 @@ html, body, #root {
 .field input[type="color"] { width: 32px; height: 24px; padding: 1px; cursor: pointer; }
 .field input[type="number"] { width: 70px; }
 
+.export-options { display: grid; gap: 10px; border: 0; min-width: 0; }
+.export-options .field input, .export-options .field select { min-width: 0; padding: 6px 8px; }
+.export-options p { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.export-checks { display: flex; gap: 12px; flex-wrap: wrap; }
+.export-checks label { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+.export-log, .export-error {
+  margin-top: 12px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap;
+  border-radius: 4px; padding: 8px; background: var(--bg-dark); color: var(--text-muted);
+  font: 11px/1.5 monospace;
+}
+.export-error { color: #fca5a5; border: 1px solid var(--danger); }
+.export-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
 /* ---- Object list ---- */
 .object-list-item {
   display: flex; align-items: center; justify-content: space-between;

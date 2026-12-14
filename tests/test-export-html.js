@@ -5,6 +5,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
+const vm = require('node:vm');
 
 let passed = 0;
 let failed = 0;
@@ -27,7 +29,7 @@ async function main() {
   const sanitizedModuleSource = moduleSource.replace(
     "import tailwindBrowserJs from '@tailwindcss/browser?raw';",
     "const tailwindBrowserJs = '';",
-  );
+  ).replace('./runtimeShared.mjs', pathToFileURL(path.join(path.dirname(modulePath), 'runtimeShared.mjs')).href);
   const playModePath = path.join(__dirname, '..', 'editor', 'src', 'renderer', 'components', 'PlayMode.jsx');
   const playModeSource = fs.readFileSync(playModePath, 'utf8');
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(sanitizedModuleSource).toString('base64')}`;
@@ -48,6 +50,27 @@ async function main() {
     },
   };
   const disabledFullscreenHtml = await buildExportHtml(disabledFullscreenProject, JSON.stringify(disabledFullscreenProject), 'html-zip', { minify: false });
+
+  for (const minify of [true, false]) {
+    const hostile = {
+      ...project,
+      meta: { name: 'Title & </title><script>bad()</script>', display: { backgroundColor: '</style><script>bad()</script>' } },
+      scripts: [{ id: 'test', language: 'ui', source: 'const html = "</script>";\n// trailing comment' }],
+    };
+    const generated = await buildExportHtml(hostile, JSON.stringify(hostile), 'single-html', { minify });
+    const scripts = Array.from(generated.matchAll(/<script>([\s\S]*?)<\/script>/gi));
+    assert(scripts.length === 3 && !generated.includes('<script>bad()'), 'title and CSS cannot inject inline scripts');
+    for (const [, source] of scripts) new vm.Script(source);
+    const data = generated.match(/<script id="koz-project" type="application\/json">([\s\S]*?)<\/script>/)[1];
+    assert(JSON.parse(data).scripts[0].source === hostile.scripts[0].source, 'project data survives embedding');
+    assert(!generated.includes('EXPORT | '), 'standalone games do not draw an editor debug overlay');
+  }
+  const pwa = await buildExportHtml(project, JSON.stringify(project), 'pwa', { minify: true });
+  assert(pwa.includes('rel="manifest"') && pwa.includes("serviceWorker.register('./sw.js')"), 'PWA links its manifest and worker');
+  const online = await buildExportHtml(project, JSON.stringify(project), 'pwa', { pwaOfflineCache: false });
+  assert(!online.includes('serviceWorker.register') && !html.includes('rel="manifest"'), 'worker and manifest respect target and settings');
+  const broken = { scripts: [{ name: 'Bad script', source: 'function onInit( {' }] };
+  await require('node:assert/strict').rejects(buildExportHtml(broken, JSON.stringify(broken), 'single-html'), /Bad script/);
 
   assert(html.includes('id="game-2d"'), 'export includes a dedicated 2D canvas');
   assert(html.includes('id="game-3d"'), 'export includes a dedicated WebGL canvas');

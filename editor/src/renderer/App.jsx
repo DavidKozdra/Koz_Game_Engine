@@ -26,7 +26,7 @@ import {
   getProjectResolution,
   materializePrefabObject,
 } from './state/projectModel.js';
-import { buildExportHtml } from './lib/exportHtml.js';
+import ExportDialog from './components/ExportDialog.jsx';
 import {
   getBrowserProjectCapabilities,
   getBrowserProjectsRootLabel,
@@ -36,7 +36,6 @@ import {
   saveBrowserProject,
   saveBrowserProjectAs,
 } from './lib/browserProjects.js';
-import { getDefaultExportTarget, getExportTargetOptions } from './lib/exportTargets.js';
 import template2dPlatformer from '../../../projects/template-2d-platformer/project.json';
 import template2dAdventurePlatformer from '../../../projects/template-2d-adventure-platformer/project.json';
 import template2dClicker from '../../../projects/template-2d-clicker/project.json';
@@ -422,33 +421,6 @@ function instantiateFromPrefab(prefab, _projectView, x, y) {
   });
 }
 
-function stripAssetsForExport(project) {
-  const next = JSON.parse(JSON.stringify(project));
-  next.assets = [];
-  const clearObjectAssets = (obj) => {
-    if (!obj || !obj.components || !obj.components.Sprite) return;
-    obj.components.Sprite.assetId = null;
-    obj.components.Sprite.frameAssetIds = [];
-  };
-  (next.objects || []).forEach(clearObjectAssets);
-  (next.scenes || []).forEach((scene) => (scene.objects || []).forEach(clearObjectAssets));
-  (next.cellTypes || []).forEach((type) => { if (type) type.imageAssetId = null; });
-  return next;
-}
-
-function stripScriptsForExport(project) {
-  const next = JSON.parse(JSON.stringify(project));
-  next.scripts = [];
-  const clearObjectScripts = (obj) => {
-    if (!obj || !obj.components) return;
-    delete obj.components.ScriptBinding;
-    obj.components.ScriptBindings = [];
-  };
-  (next.objects || []).forEach(clearObjectScripts);
-  (next.scenes || []).forEach((scene) => (scene.objects || []).forEach(clearObjectScripts));
-  return next;
-}
-
 function resolveActiveScene(project) {
   return resolveScene(project, project && project.activeSceneId);
 }
@@ -550,11 +522,6 @@ function getRendererApi() {
   return typeof window !== 'undefined' && window.api ? window.api : null;
 }
 
-function getSafeExportFileName(value) {
-  const trimmed = String(value || '').trim();
-  return trimmed || 'game';
-}
-
 function normalizeProjectFile(fileInfo = {}) {
   return {
     projectPath: fileInfo.projectPath || null,
@@ -599,20 +566,7 @@ function App() {
   const [rightWidth, setRightWidth] = useState(260);
   const [logs, setLogs] = useState([]);
   const [showExportModal, setShowExportModal] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState([]);
-  const [exportConfig, setExportConfig] = useState({
-    target: 'html-zip',
-    fileName: '',
-    includeAssets: true,
-    includeScripts: true,
-    minify: true,
-    pwaOfflineCache: true,
-    electronSingleFile: false,
-    tarGzip: true,
-    desktopPlatform: 'auto',
-    desktopFormat: 'portable',
-  });
+  const pendingScripts = useRef(new Map());
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
   const showToast = useCallback((message, duration = 2000) => {
@@ -623,17 +577,6 @@ function App() {
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
   const [mainTab, setMainTab] = useState('world');
-  const inferredPlatform = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform)
-    ? 'mac'
-    : typeof navigator !== 'undefined' && /win/i.test(navigator.platform)
-      ? 'win'
-      : 'linux';
-  const effectiveDesktopPlatform = exportConfig.desktopPlatform === 'auto' ? inferredPlatform : exportConfig.desktopPlatform;
-  const desktopFormats = effectiveDesktopPlatform === 'win'
-    ? ['portable', 'nsis', 'zip']
-    : effectiveDesktopPlatform === 'mac'
-      ? ['dmg', 'zip']
-      : ['AppImage', 'deb', 'zip'];
   const projectView = withSceneView(project, editorState.sceneId);
   const playViewportRef = useRef(null);
   const playShellRef = useRef(null);
@@ -645,8 +588,6 @@ function App() {
   const browserProjectCapabilities = useMemo(() => getBrowserProjectCapabilities(), []);
   const rendererApi = getRendererApi();
   const isElectronProjectMode = !!(rendererApi && typeof rendererApi.listProjects === 'function');
-  const hasNativeExport = !!(rendererApi && typeof rendererApi.exportBuild === 'function');
-  const exportTargetOptions = useMemo(() => getExportTargetOptions(hasNativeExport), [hasNativeExport]);
   const loadFromFileLabel = isElectronProjectMode
     ? 'Load From File'
     : browserProjectCapabilities.canOpenFilePicker
@@ -1470,7 +1411,12 @@ function App() {
   }, [project, projectView, mutateActiveScene]);
 
   // ---- Scripts ----
+  const handleScriptSaved = useCallback((id, source) => {
+    if (pendingScripts.current.get(id) === source) pendingScripts.current.delete(id);
+  }, []);
+
   const handleUpdateScript = useCallback((id, patch) => {
+    if (typeof patch.source === 'string') pendingScripts.current.set(id, patch.source);
     setProject(prev => ({ ...prev, scripts: prev.scripts.map(s => s.id === id ? { ...s, ...patch } : s) }));
   }, []);
 
@@ -1691,6 +1637,7 @@ def on_update(self, engine, dt):
       }
       const next = ensureProjectShape(data);
       const nextSceneId = guessInitialEditorSceneId(next);
+      pendingScripts.current.clear();
       setProject(next);
       setEditorState((prev) => ({
         ...prev,
@@ -1856,6 +1803,7 @@ def on_update(self, engine, dt):
     const name = (newProjectName || 'Untitled Project').trim() || 'Untitled Project';
     const nextProject = createProjectFromTemplate(newProjectTemplate, { name });
     const nextSceneId = guessInitialEditorSceneId(nextProject);
+    pendingScripts.current.clear();
     setProject(nextProject);
     setShowProjectSelector(false);
     setProjectFile(normalizeProjectFile({ name }));
@@ -1901,110 +1849,8 @@ def on_update(self, engine, dt):
   }, [editorState.sceneId]);
 
   const openExportModal = useCallback(() => {
-    if (!project) return;
-    const normalized = ensureProjectShape(project);
-    const defaultTarget = getDefaultExportTarget((normalized.build && normalized.build.target) || 'html-zip', hasNativeExport);
-    setExportConfig(prev => ({
-      ...prev,
-      target: defaultTarget,
-      fileName: normalized.meta && normalized.meta.name ? normalized.meta.name : 'game',
-    }));
-    setExportProgress([]);
-    setShowExportModal(true);
-  }, [hasNativeExport, project]);
-
-  const handleExport = useCallback(async () => {
-    if (isExporting) return;
-    const normalized = ensureProjectShape(project);
-    const target = getDefaultExportTarget(exportConfig.target || 'html-zip', hasNativeExport);
-    const persistedProject = ensureProjectShape({
-      ...normalized,
-      build: { ...normalized.build, target },
-      exportOptions: {
-        includeAssets: exportConfig.includeAssets,
-        includeScripts: exportConfig.includeScripts,
-        minify: exportConfig.minify,
-        pwaOfflineCache: exportConfig.pwaOfflineCache,
-        electronSingleFile: exportConfig.electronSingleFile,
-        tarGzip: exportConfig.tarGzip,
-        desktopPlatform: exportConfig.desktopPlatform,
-        desktopFormat: exportConfig.desktopFormat,
-      },
-    });
-
-    // Read latest script sources from disk before exporting
-    const hasFileApi = window.api && typeof window.api.loadScript === 'function';
-    if (hasFileApi && projectFile.folderPath && Array.isArray(persistedProject.scripts)) {
-      const refreshed = await Promise.all(
-        persistedProject.scripts.map(async (script) => {
-          if (!script.filePath) return script;
-          try {
-            const result = await window.api.loadScript(projectFile.folderPath, script.filePath);
-            if (result && result.ok && typeof result.content === 'string') {
-              return { ...script, source: result.content };
-            }
-          } catch (err) {
-            console.warn('Failed to read script from disk for export:', script.filePath, err);
-          }
-          return script;
-        })
-      );
-      persistedProject.scripts = refreshed;
-    }
-
-    setProject(persistedProject);
-
-    let projectForExport = JSON.parse(JSON.stringify(persistedProject));
-    if (!exportConfig.includeAssets) projectForExport = stripAssetsForExport(projectForExport);
-    if (!exportConfig.includeScripts) projectForExport = stripScriptsForExport(projectForExport);
-
-    const json = exportConfig.minify ? JSON.stringify(projectForExport) : JSON.stringify(projectForExport, null, 2);
-    const html = await buildExportHtml(projectForExport, json, target, { minify: exportConfig.minify });
-    const baseName = getSafeExportFileName(exportConfig.fileName || projectForExport.meta.name || 'game');
-
-    const electronApi = hasNativeExport ? rendererApi : null;
-    if (electronApi) {
-      setIsExporting(true);
-      setExportProgress((prev) => [...prev, `Starting export for ${target}...`]);
-      electronApi.exportBuild({
-        target,
-        fileName: baseName,
-        html,
-        projectJson: json,
-        options: {
-          includeAssets: exportConfig.includeAssets,
-          includeScripts: exportConfig.includeScripts,
-          minify: exportConfig.minify,
-          pwaOfflineCache: exportConfig.pwaOfflineCache,
-          electronSingleFile: exportConfig.electronSingleFile,
-          tarGzip: exportConfig.tarGzip,
-          desktopPlatform: exportConfig.desktopPlatform,
-          desktopFormat: exportConfig.desktopFormat,
-        },
-      }).then((result) => {
-        setIsExporting(false);
-        if (result && result.ok) {
-          setShowExportModal(false);
-          addLog({ type: 'info', message: `Exported build target: ${target}`, time: new Date().toLocaleTimeString() });
-          if (result.warning) {
-            addLog({ type: 'warn', message: result.warning, time: new Date().toLocaleTimeString() });
-          }
-        } else if (result && result.canceled) {
-          addLog({ type: 'warn', message: 'Export canceled', time: new Date().toLocaleTimeString() });
-        } else {
-          addLog({ type: 'error', message: `Export failed: ${(result && result.error) || 'Unknown error'}`, time: new Date().toLocaleTimeString() });
-        }
-      });
-      return;
-    }
-
-    const blob = new Blob([html], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = baseName + '.html'; a.click();
-    URL.revokeObjectURL(url);
-    setShowExportModal(false);
-    addLog({ type: 'info', message: `Exported fallback HTML: ${target}`, time: new Date().toLocaleTimeString() });
-  }, [project, addLog, exportConfig, hasNativeExport, isExporting, projectFile.folderPath, rendererApi]);
+    if (project) setShowExportModal(true);
+  }, [project]);
 
   // ---- Bottom panel resize ----
   const handleResizeStart = useCallback((e) => {
@@ -2042,6 +1888,7 @@ def on_update(self, engine, dt):
   // ---- Keyboard shortcuts ----
   useEffect(() => {
     function handleKey(e) {
+      if (showExportModal) return;
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
       if (e.target.closest('.cm-editor')) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -2097,39 +1944,19 @@ def on_update(self, engine, dt):
     }
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [handleUndo, handleRedo, handleSave, handleSaveAs, handlePlayToggle, handleTogglePlayFullscreen, updateEditor, editorState.camera, editorState.selectedObjectId, editorState.selectedObjectIds, handleRemoveObject, handleDuplicateObject, isPlaying, playDisplay.allowFullscreen, pushUndo, mutateActiveScene]);
+  }, [showExportModal, handleUndo, handleRedo, handleSave, handleSaveAs, handlePlayToggle, handleTogglePlayFullscreen, updateEditor, editorState.camera, editorState.selectedObjectId, editorState.selectedObjectIds, handleRemoveObject, handleDuplicateObject, isPlaying, playDisplay.allowFullscreen, pushUndo, mutateActiveScene]);
 
   useEffect(() => {
     if (!window.api || typeof window.api.onMenuEvent !== 'function') return;
     const unbind = window.api.onMenuEvent((eventName) => {
+      if (showExportModal) return;
       if (eventName === 'menu-save') handleSave();
       if (eventName === 'menu-save-as') handleSaveAs();
       if (eventName === 'menu-load') handleLoad();
       if (eventName === 'menu-export') openExportModal();
     });
     return () => { if (typeof unbind === 'function') unbind(); };
-  }, [handleSave, handleSaveAs, handleLoad, openExportModal]);
-
-  useEffect(() => {
-    if (!window.api || typeof window.api.onExportProgress !== 'function') return;
-    const unbind = window.api.onExportProgress((entry) => {
-      if (!entry || !entry.message) return;
-      setExportProgress((prev) => [...prev.slice(-199), entry.message]);
-    });
-    return () => { if (typeof unbind === 'function') unbind(); };
-  }, []);
-
-  useEffect(() => {
-    const nextTarget = getDefaultExportTarget(exportConfig.target, hasNativeExport);
-    if (nextTarget === exportConfig.target) return;
-    setExportConfig((prev) => ({ ...prev, target: nextTarget }));
-  }, [exportConfig.target, hasNativeExport]);
-
-  useEffect(() => {
-    if (exportConfig.target !== 'electron-exe') return;
-    if (desktopFormats.includes(exportConfig.desktopFormat)) return;
-    setExportConfig((prev) => ({ ...prev, desktopFormat: desktopFormats[0] || 'portable' }));
-  }, [exportConfig.target, exportConfig.desktopFormat, desktopFormats]);
+  }, [handleSave, handleSaveAs, handleLoad, openExportModal, showExportModal]);
 
   useEffect(() => {
     const theme = (project && project.editorTheme) || 'slate';
@@ -2492,6 +2319,7 @@ def on_update(self, engine, dt):
                 <ScriptEditor
                   project={projectView}
                   onUpdateScript={handleUpdateScript}
+                  onScriptSaved={handleScriptSaved}
                   onAddScript={handleAddScript}
                   onDeleteScript={handleDeleteScript}
                   selectedId={editorState.selectedScriptId}
@@ -2567,82 +2395,23 @@ def on_update(self, engine, dt):
           </div>
         </div>
       )}
-      <Modal open={showExportModal} title="Export Project" onClose={() => setShowExportModal(false)}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div className="field">
-            <label>Target</label>
-            <select value={exportConfig.target} onChange={(e) => setExportConfig(prev => ({ ...prev, target: e.target.value }))}>
-              {exportTargetOptions.map((option) => (
-                <option key={`export-target-${option.value}`} value={option.value}>{option.label}</option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label>Filename</label>
-            <input
-              value={exportConfig.fileName}
-              onChange={(e) => setExportConfig(prev => ({ ...prev, fileName: e.target.value }))}
-              placeholder="Build file name"
-            />
-          </div>
-          <div className="field">
-            <label>Assets</label>
-            <input type="checkbox" checked={exportConfig.includeAssets} onChange={(e) => setExportConfig(prev => ({ ...prev, includeAssets: e.target.checked }))} />
-            <label>Scripts</label>
-            <input type="checkbox" checked={exportConfig.includeScripts} onChange={(e) => setExportConfig(prev => ({ ...prev, includeScripts: e.target.checked }))} />
-            <label>Minify</label>
-            <input type="checkbox" checked={exportConfig.minify} onChange={(e) => setExportConfig(prev => ({ ...prev, minify: e.target.checked }))} />
-          </div>
-          {exportConfig.target === 'pwa' && (
-            <div className="field">
-              <label>Offline Cache</label>
-              <input type="checkbox" checked={exportConfig.pwaOfflineCache} onChange={(e) => setExportConfig(prev => ({ ...prev, pwaOfflineCache: e.target.checked }))} />
-            </div>
-          )}
-          {exportConfig.target === 'electron-exe' && (
-            <>
-              <div className="field">
-                <label>Platform</label>
-                <select value={exportConfig.desktopPlatform} onChange={(e) => setExportConfig(prev => ({ ...prev, desktopPlatform: e.target.value }))}>
-                  <option value="auto">Auto (current OS)</option>
-                  <option value="win">Windows</option>
-                  <option value="linux">Linux</option>
-                  <option value="mac">macOS</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>Format</label>
-                <select value={exportConfig.desktopFormat} onChange={(e) => setExportConfig(prev => ({ ...prev, desktopFormat: e.target.value }))}>
-                  {desktopFormats.map((fmt) => (
-                    <option key={`desktop-fmt-${fmt}`} value={fmt}>{fmt}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>Single File</label>
-                <input type="checkbox" checked={exportConfig.electronSingleFile} onChange={(e) => setExportConfig(prev => ({ ...prev, electronSingleFile: e.target.checked }))} />
-              </div>
-            </>
-          )}
-          {exportConfig.target === 'tarball' && (
-            <div className="field">
-              <label>gzip</label>
-              <input type="checkbox" checked={exportConfig.tarGzip} onChange={(e) => setExportConfig(prev => ({ ...prev, tarGzip: e.target.checked }))} />
-            </div>
-          )}
-          {exportProgress.length > 0 && (
-            <div style={{ border: '1px solid var(--border)', borderRadius: 4, padding: 6, background: '#0b1220', maxHeight: 120, overflow: 'auto', fontFamily: "'JetBrains Mono', monospace", fontSize: 11 }}>
-              {exportProgress.map((line, i) => (
-                <div key={`exp-line-${i}`} style={{ color: '#94a3b8' }}>{line}</div>
-              ))}
-            </div>
-          )}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-            <button className="btn btn-sm" onClick={() => setShowExportModal(false)} disabled={isExporting}>Cancel</button>
-            <button className="btn btn-sm btn-play" onClick={handleExport} disabled={isExporting}>{isExporting ? 'Exporting...' : 'Export'}</button>
-          </div>
-        </div>
-      </Modal>
+      {showExportModal && project && (
+        <ExportDialog
+          project={project}
+          projectFile={projectFile}
+          api={rendererApi}
+          pendingScripts={pendingScripts.current}
+          onClose={() => setShowExportModal(false)}
+          onSuccess={(build, exportOptions, path) => {
+            setProject(prev => ({ ...prev, build, exportOptions }));
+            setShowExportModal(false);
+            const message = 'Exported ' + path;
+            addLog({ type: 'info', message, time: new Date().toLocaleTimeString() });
+            showToast(message, 4500);
+          }}
+          onError={message => addLog({ type: 'error', message, time: new Date().toLocaleTimeString() })}
+        />
+      )}
       {toast && (
         <div style={{
           position: 'fixed', bottom: 24, left: '50%', transform: 'translateX(-50%)',
