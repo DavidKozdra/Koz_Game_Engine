@@ -1,6 +1,37 @@
+import { compileGameScript, createAnimator, createKozUIManager, readGameState } from '../lib/runtimeShared.mjs';
 import React, { useRef, useEffect, useCallback } from 'react';
 import { getCellType, normalizeCellTypeId } from '../state/projectModel.js';
 import { buildWorldSparseIndex, queryWorldSparseIndex } from '../lib/worldSparseIndex.js';
+import {
+  createObjectSpatialIndex,
+  queryObjectSpatialIndex,
+  rebuildObjectSpatialIndex,
+  syncObjectSpatialIndex,
+} from '../lib/objectSpatialIndex.js';
+
+const TAILWIND_RE = /@apply\s|@tailwind\s|@import\s+["']tailwindcss["']|@theme\s/;
+let tailwindLoaded = false;
+function needsTailwind(source) { return TAILWIND_RE.test(source); }
+async function ensureTailwind() {
+  if (tailwindLoaded) return;
+  await import('@tailwindcss/browser');
+  tailwindLoaded = true;
+}
+
+let sucraseTransform = null;
+async function ensureSucrase() {
+  if (sucraseTransform) return;
+  const mod = await import('sucrase');
+  sucraseTransform = mod.transform;
+}
+function transpileTS(source) {
+  if (!sucraseTransform) return source;
+  try {
+    return sucraseTransform(source, { transforms: ['typescript'] }).code;
+  } catch (e) {
+    throw new Error(`TypeScript error: ${e.message}`);
+  }
+}
 
 /**
  * In-editor play mode.
@@ -9,9 +40,72 @@ import { buildWorldSparseIndex, queryWorldSparseIndex } from '../lib/worldSparse
  */
 
 const CELL_SIZE = 24;
+const PLAY_OBJECT_CULL_MARGIN = CELL_SIZE * 4;
 const PLAY_RENDER_MODE_WEBGL_3D = 'webgl-3d';
+const LIGHTING_MODE_PIXEL = 'pixel';
+const LIGHTING_MODE_SOFT = 'soft';
+const LIGHTING_COLOR_PRESET_NONE = 'none';
+const LIGHTING_COLOR_PRESETS = new Set(['none', 'warm', 'cool', 'noir', 'neon', 'sunset', 'moonlight']);
+const LIGHTING_COLOR_PRESET_PROFILES = {
+  warm: {
+    ambientRgb: [255, 184, 128],
+    ambientMix: 0.18,
+    fogRgb: [120, 68, 38],
+    fogMix: 0.28,
+    lightRgb: [255, 214, 156],
+    lightMix: 0.26,
+  },
+  cool: {
+    ambientRgb: [126, 168, 255],
+    ambientMix: 0.2,
+    fogRgb: [28, 64, 124],
+    fogMix: 0.3,
+    lightRgb: [188, 228, 255],
+    lightMix: 0.24,
+  },
+  noir: {
+    ambientRgb: [156, 163, 175],
+    ambientMix: 0.12,
+    fogRgb: [11, 15, 23],
+    fogMix: 0.48,
+    lightRgb: [226, 232, 240],
+    lightMix: 0.12,
+    desaturate: 0.78,
+  },
+  neon: {
+    ambientRgb: [82, 32, 118],
+    ambientMix: 0.18,
+    fogRgb: [24, 11, 44],
+    fogMix: 0.36,
+    lightRgb: [74, 255, 209],
+    lightMix: 0.34,
+  },
+  sunset: {
+    ambientRgb: [255, 145, 102],
+    ambientMix: 0.24,
+    fogRgb: [111, 39, 64],
+    fogMix: 0.28,
+    lightRgb: [255, 200, 130],
+    lightMix: 0.22,
+  },
+  moonlight: {
+    ambientRgb: [130, 158, 220],
+    ambientMix: 0.22,
+    fogRgb: [11, 28, 72],
+    fogMix: 0.38,
+    lightRgb: [198, 220, 255],
+    lightMix: 0.26,
+  },
+};
 const DEFAULT_SCENE_LIGHTING = {
   enabled: false,
+  mode: LIGHTING_MODE_PIXEL,
+  flicker: false,
+  volumetric: false,
+  fogBoost: 0,
+  dither: false,
+  vignette: 0,
+  colorPreset: LIGHTING_COLOR_PRESET_NONE,
   ambientColor: '#0b1220',
   ambientIntensity: 0.35,
   overlayOpacity: 0.82,
@@ -28,6 +122,33 @@ const DEFAULT_LIGHT_COMPONENT = {
   offsetY: 0,
   height: 18,
 };
+
+function resolvePlayKeyCode(event) {
+  if (!event) return 0;
+  const numeric = Number(event.keyCode || event.which);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  const code = typeof event.code === 'string' ? event.code : '';
+  if (code === 'Space') return 32;
+  if (code === 'ArrowLeft') return 37;
+  if (code === 'ArrowUp') return 38;
+  if (code === 'ArrowRight') return 39;
+  if (code === 'ArrowDown') return 40;
+  if (code === 'ShiftLeft' || code === 'ShiftRight') return 16;
+  if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
+  const key = typeof event.key === 'string' ? event.key : '';
+  if (key === ' ') return 32;
+  if (key === 'ArrowLeft') return 37;
+  if (key === 'ArrowUp') return 38;
+  if (key === 'ArrowRight') return 39;
+  if (key === 'ArrowDown') return 40;
+  if (key === 'Shift') return 16;
+  if (/^[a-z]$/i.test(key)) return key.toUpperCase().charCodeAt(0);
+  return 0;
+}
+
+function isEditableTarget(target) {
+  return !!(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable));
+}
 
 export function usePlayMode(project, onLog) {
   const stateRef = useRef(null);
@@ -68,11 +189,12 @@ export function usePlayMode(project, onLog) {
     canvasRef.current = use3d ? (canvas3d || canvas2d) : (canvas2d || canvas3d);
   }, []);
 
-  const start = useCallback(() => {
+  const start = useCallback(async () => {
     if (!project) return;
 
     // Deep clone project as runtime snapshot (isolate from editor)
     const snapshot = JSON.parse(JSON.stringify(project));
+    const scriptFactoryCache = new Map();
 
     const scripts = {};
     const cssStyleElements = new Map();
@@ -82,7 +204,14 @@ export function usePlayMode(project, onLog) {
     (snapshot.scripts || []).forEach(s => { scripts[s.id] = s; });
     const scriptingConfig = snapshot.scripting || { engines: { javascript: true } };
     const assetById = new Map((snapshot.assets || []).map((a) => [a.id, a]));
+    const prefabById = new Map((snapshot.prefabs || []).map((prefab) => [prefab.id, prefab]));
     const warnedMissingAssets = new Set();
+
+    // Lazily load Tailwind CSS browser compiler if any CSS script uses Tailwind syntax
+    const hasTailwind = Object.values(scripts).some(s => s.language === 'css' && needsTailwind(s.source || ''));
+    const hasTypeScript = Object.values(scripts).some(s => s.language === 'typescript');
+    if (hasTailwind) await ensureTailwind();
+    if (hasTypeScript) await ensureSucrase();
 
     // Build console interceptor
     const makeConsole = () => ({
@@ -97,14 +226,71 @@ export function usePlayMode(project, onLog) {
       const target = document.head || document.documentElement || document.body;
       if (!target) return;
       const styleNode = document.createElement('style');
-      styleNode.type = 'text/css';
+      if (tailwindLoaded) styleNode.setAttribute('type', 'text/tailwindcss');
       styleNode.setAttribute('data-koz-play-css-script', script.id);
       styleNode.textContent = String(script.source || '');
       target.appendChild(styleNode);
       cssStyleElements.set(script.id, styleNode);
     };
+    const normalizeLookupValue = (value) => (typeof value === 'string' ? value.trim() : '');
+    const findRuntimeObjectByName = (objects, value) => {
+      const lookup = normalizeLookupValue(value);
+      if (!lookup) return null;
+      const lower = lookup.toLowerCase();
+      const list = Array.isArray(objects) ? objects : [];
+      let caseInsensitiveMatch = null;
+      for (const obj of list) {
+        if (!obj) continue;
+        const fields = [obj.name, obj.prefabName];
+        for (const field of fields) {
+          if (typeof field !== 'string' || !field) continue;
+          if (field === lookup) return obj;
+          if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+        }
+      }
+      return caseInsensitiveMatch;
+    };
+    const findRuntimeObjectById = (objects, value) => {
+      const lookup = normalizeLookupValue(value);
+      if (!lookup) return null;
+      const lower = lookup.toLowerCase();
+      const list = Array.isArray(objects) ? objects : [];
+      const exactId = list.find((obj) => obj && obj.id === lookup);
+      if (exactId) return exactId;
+      let caseInsensitiveMatch = null;
+      for (const obj of list) {
+        if (!obj) continue;
+        const fields = [obj.sourceObjectId, obj.prefabId];
+        for (const field of fields) {
+          if (typeof field !== 'string' || !field) continue;
+          if (field === lookup) return obj;
+          if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+        }
+        if (!caseInsensitiveMatch && typeof obj.id === 'string' && obj.id.toLowerCase() === lower) {
+          caseInsensitiveMatch = obj;
+        }
+      }
+      return caseInsensitiveMatch;
+    };
+    const findRuntimeObjectsByType = (objects, type) => {
+      const lookup = normalizeLookupValue(type);
+      if (!lookup) return [];
+      const lower = lookup.toLowerCase();
+      return (objects || []).filter((obj) => obj && typeof obj.type === 'string' && (obj.type === lookup || obj.type.toLowerCase() === lower));
+    };
+    const findRuntimeObject = (objects, value) => {
+      const lookup = normalizeLookupValue(value);
+      if (!lookup) return null;
+      return (
+        findRuntimeObjectByName(objects, lookup) ||
+        findRuntimeObjectById(objects, lookup) ||
+        findRuntimeObjectsByType(objects, lookup)[0] ||
+        null
+      );
+    };
     const buildRuntimeObject = (obj) => {
       const t = (obj.components && obj.components.Transform) || {};
+      const prefab = obj && obj.prefabId ? prefabById.get(obj.prefabId) : null;
       const tx = Number.isFinite(t.x) ? t.x : (Number.isFinite(obj.x) ? obj.x : 0);
       const ty = Number.isFinite(t.y) ? t.y : (Number.isFinite(obj.y) ? obj.y : 0);
       const tro = Number.isFinite(t.rotation) ? t.rotation : 0;
@@ -114,6 +300,9 @@ export function usePlayMode(project, onLog) {
       const sh = (obj.components && obj.components.Sprite && obj.components.Sprite.height) || 32;
       return {
         id: obj.id, name: obj.name, type: obj.type,
+        prefabId: obj.prefabId || null,
+        prefabName: prefab && prefab.name ? prefab.name : null,
+        sourceObjectId: prefab && prefab.sourceObjectId ? prefab.sourceObjectId : null,
         x: tx, y: ty,
         rotation: tro,
         scaleX: tsx,
@@ -121,7 +310,7 @@ export function usePlayMode(project, onLog) {
         width: sw * tsx,
         height: sh * tsy,
         color: (obj.components && obj.components.Sprite && obj.components.Sprite.color) || '#4ade80',
-        components: obj.components || {},
+        components: JSON.parse(JSON.stringify(obj.components || {})),
       };
     };
     const clearSceneCss = () => {
@@ -146,6 +335,17 @@ export function usePlayMode(project, onLog) {
         });
       });
     };
+    const compileScriptFactory = (script) => {
+      if (!script || !script.id) return null;
+      const source = String(script.source || '');
+      const language = script.language || 'javascript';
+      const cached = scriptFactoryCache.get(script.id);
+      if (cached && cached.source === source && cached.language === language) return cached.factory;
+      const jsSource = language === 'typescript' ? transpileTS(source) : source;
+      const factory = compileGameScript(jsSource);
+      scriptFactoryCache.set(script.id, { source, language, factory });
+      return factory;
+    };
 
     const state = {
       running: true,
@@ -160,14 +360,23 @@ export function usePlayMode(project, onLog) {
       gameObjects: [],
       assetById,
       scriptInstances: [],
-      animClips,
       keys: keysRef.current,
       cameraConfig: snapshot.camera || {},
       viewX: 0,
       viewY: 0,
       worldSparse: null,
+      objectSpatialIndex: createObjectSpatialIndex(),
+      objectLayerOrder: buildPlayObjectLayerOrder(snapshot),
       cssStyleElements,
+      lightingCanvas: null,
+      lightingCtx: null,
+      _debug: {
+        canvasSignature: '',
+        missingCanvasLogged: false,
+      },
     };
+    state.storageApi = createPlayStorageApi(snapshot);
+    state.particleSystem = createPlayParticleSystem(assetById, imageCacheRef);
     state.render3D = createInitialPlay3DState(state);
     stateRef.current = state;
     syncCanvasMode(state.renderMode);
@@ -232,6 +441,7 @@ export function usePlayMode(project, onLog) {
       }
       return runtimeState.sceneLighting;
     };
+    state.animator = createAnimator(state.gameObjects, animClips);
     const createEngineForState = (runtimeState) => {
       const engine = {
         gameObjects: runtimeState.gameObjects,
@@ -239,17 +449,23 @@ export function usePlayMode(project, onLog) {
         sceneId: runtimeState.activeSceneId,
         uiManager: runtimeState.uiManager || null,
         audio: runtimeState.audioSystem ? runtimeState.audioSystem.api : null,
+        storage: runtimeState.storageApi || null,
+        save: runtimeState.storageApi || null,
+        particles: runtimeState.particleSystem ? runtimeState.particleSystem.api : null,
         renderer3d: runtimeState.renderer3dController || null,
         sceneManager: runtimeState.sceneManager || null,
         lightingManager: runtimeState.lightingManager || null,
         lighting: runtimeState.lightingManager || null,
-        findObject: (id) => runtimeState.gameObjects.find((o) => o.id === id) || null,
-        findObjectsByType: (type) => runtimeState.gameObjects.filter((o) => o.type === type),
+        findObject: (value) => findRuntimeObject(runtimeState.gameObjects, value),
+        findObjectById: (value) => findRuntimeObjectById(runtimeState.gameObjects, value),
+        findObjectsByType: (type) => findRuntimeObjectsByType(runtimeState.gameObjects, type),
+        findObjectByType: (type) => findRuntimeObjectsByType(runtimeState.gameObjects, type)[0] || null,
         keyIsDown: (code) => keysRef.current.has(code),
         viewport: {
           width: canvasRef.current ? canvasRef.current.width : 960,
           height: canvasRef.current ? canvasRef.current.height : 540,
         },
+        animator: runtimeState.animator.api,
       };
       const worldMetrics = resolveWorldMetrics(runtimeState.world, CELL_SIZE);
       if (worldMetrics) engine.world = createPlayWorldApi(runtimeState.projectSnapshot || {}, runtimeState, worldMetrics);
@@ -281,9 +497,12 @@ export function usePlayMode(project, onLog) {
       runtimeState.projectSnapshot.objects = nextScene.objects || runtimeState.projectSnapshot.objects;
       runtimeState.world = JSON.parse(JSON.stringify(nextScene.world || runtimeState.projectSnapshot.world || {}));
       runtimeState.gameObjects.splice(0, runtimeState.gameObjects.length, ...((nextScene.objects || runtimeState.projectSnapshot.objects || []).map(buildRuntimeObject)));
+      rebuildObjectSpatialIndex(runtimeState.objectSpatialIndex, runtimeState.gameObjects);
       runtimeState.sceneLighting = resolvePlayLightingSettings(runtimeState, nextScene);
       runtimeState.scriptInstances = [];
       runtimeState.pendingSceneId = null;
+      runtimeState.animator.reset();
+      if (runtimeState.particleSystem) runtimeState.particleSystem.clear();
       if (runtimeState.audioSystem && runtimeState.audioSystem.api) runtimeState.audioSystem.api.stopAll();
       clearSceneCss();
       if (runtimeState.uiManager && typeof runtimeState.uiManager.clear === 'function') runtimeState.uiManager.clear();
@@ -300,18 +519,19 @@ export function usePlayMode(project, onLog) {
         bindings.forEach((binding) => {
           if (!binding.active || !binding.scriptId || !scripts[binding.scriptId]) return;
           try {
-            const src = scripts[binding.scriptId].source;
             const language = scripts[binding.scriptId].language || 'javascript';
             if (language === 'css') {
               applyCssScript(scripts[binding.scriptId]);
               return;
             }
-            const enabled = language === 'javascript' || !!(scriptingConfig.engines && scriptingConfig.engines[language]);
-            if (!enabled || language !== 'javascript') {
+            const isJsLike = language === 'javascript' || language === 'ui';
+            const isTS = language === 'typescript';
+            const enabled = isJsLike || isTS || !!(scriptingConfig.engines && scriptingConfig.engines[language]);
+            if (!enabled) {
               onLog({ type: 'warn', message: `Script "${scripts[binding.scriptId].name}" skipped (${language} runtime unavailable in play mode).`, time: new Date().toLocaleTimeString() });
               return;
             }
-            const factory = new Function('return (function(self, props, console, keyIsDown, LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW, SPACE) { ' + src + ' return { onInit: typeof onInit==="function"?onInit:null, onUpdate: typeof onUpdate==="function"?onUpdate:null }; })')();
+            const factory = compileScriptFactory(scripts[binding.scriptId]);
             const props = binding.properties ? JSON.parse(JSON.stringify(binding.properties)) : {};
             const hooks = factory(obj, props, sandboxConsole, (code) => keysRef.current.has(code), 37, 39, 38, 40, 32);
             runtimeState.scriptInstances.push({ obj, hooks, props });
@@ -342,6 +562,11 @@ export function usePlayMode(project, onLog) {
       runtimeState.viewX = initialView.x;
       runtimeState.viewY = initialView.y;
       updateSceneManagerState(runtimeState);
+      onLog({
+        type: 'info',
+        message: `Play hydrate | scene ${nextScene.id} | render ${runtimeState.renderMode} | objects ${runtimeState.gameObjects.length} | visible ${getVisiblePlayObjectCount(runtimeState)} | filled chunks ${runtimeState.worldSparse && runtimeState.worldSparse.chunks ? runtimeState.worldSparse.chunks.size : 0}`,
+        time: new Date().toLocaleTimeString(),
+      });
 
       if (runInit) {
         const engine = createEngineForState(runtimeState);
@@ -478,6 +703,11 @@ export function usePlayMode(project, onLog) {
     };
     window.sceneManager = state.sceneManager;
     window.lightingManager = state.lightingManager;
+    onLog({
+      type: 'info',
+      message: `Play bootstrap | scene ${state.activeSceneId} | render ${state.renderMode} | scenes ${Array.isArray(snapshot.scenes) ? snapshot.scenes.length : 0} | top-level objects ${Array.isArray(snapshot.objects) ? snapshot.objects.length : 0} | canvas ${canvasRef.current ? 'ready' : 'pending mount'}`,
+      time: new Date().toLocaleTimeString(),
+    });
     state.hydrateScene(state.activeSceneId, true);
 
     onLog({ type: 'info', message: 'Play mode started', time: new Date().toLocaleTimeString() });
@@ -497,6 +727,9 @@ export function usePlayMode(project, onLog) {
     }
     if (state && state.audioSystem) {
       state.audioSystem.destroy();
+    }
+    if (state && state.particleSystem) {
+      state.particleSystem.clear();
     }
     if (state && state.render3D && state.render3D.runtime) {
       destroyPlayWebGLRuntime(state.render3D.runtime);
@@ -555,17 +788,7 @@ export function usePlayMode(project, onLog) {
         state.hydrateScene(state.pendingSceneId, true);
       }
 
-      // Evaluate animations
-      state.animClips.forEach(clip => {
-        if (!clip.tracks) return;
-        const dur = clip.duration || 1;
-        const t = clip.loop ? (state.elapsed % dur) : Math.min(state.elapsed, dur);
-        clip.tracks.forEach(track => {
-          const obj = state.gameObjects.find(o => o.id === track.targetObjectId);
-          if (!obj || !track.keyframes || track.keyframes.length === 0) return;
-          obj[track.property] = sampleTrack(track, t);
-        });
-      });
+      state.animator.update(dt, state.elapsed);
 
       // Engine API
       let runtimeScene = resolveRuntimeScene(state);
@@ -582,12 +805,17 @@ export function usePlayMode(project, onLog) {
             sceneId: state.activeSceneId,
             uiManager: state.uiManager || null,
             audio: state.audioSystem ? state.audioSystem.api : null,
+            storage: state.storageApi || null,
+            save: state.storageApi || null,
+            particles: state.particleSystem ? state.particleSystem.api : null,
             renderer3d: state.renderer3dController || null,
             sceneManager: state.sceneManager || null,
             lightingManager: state.lightingManager || null,
             lighting: state.lightingManager || null,
-            findObject: (id) => state.gameObjects.find(o => o.id === id) || null,
-            findObjectsByType: (type) => state.gameObjects.filter((o) => o.type === type),
+            findObject: (value) => findRuntimeObject(state.gameObjects, value),
+            findObjectById: (value) => findRuntimeObjectById(state.gameObjects, value),
+            findObjectsByType: (type) => findRuntimeObjectsByType(state.gameObjects, type),
+            findObjectByType: (type) => findRuntimeObjectsByType(state.gameObjects, type)[0] || null,
             keyIsDown: (code) => keysRef.current.has(code),
             viewport: {
               width: canvasRef.current ? canvasRef.current.width : 960,
@@ -610,7 +838,13 @@ export function usePlayMode(project, onLog) {
       // Snapshot positions before scripts so we can detect which was changed
       const prePositions = state.gameObjects.map((obj) => {
         const t = (obj.components && obj.components.Transform) || {};
-        return { x: obj.x, y: obj.y, tx: t.x, ty: t.y };
+        return {
+          tx: t.x,
+          ty: t.y,
+          transformRotation: t.rotation,
+          transformScaleX: t.scaleX,
+          transformScaleY: t.scaleY,
+        };
       });
 
       // Script updates
@@ -637,12 +871,33 @@ export function usePlayMode(project, onLog) {
         // If script changed Transform, prefer that; otherwise use obj.x/y
         if (Number.isFinite(t.x) && t.x !== pre.tx) obj.x = t.x;
         if (Number.isFinite(t.y) && t.y !== pre.ty) obj.y = t.y;
+        if (Number.isFinite(t.rotation) && t.rotation !== pre.transformRotation) obj.rotation = t.rotation;
+        if (Number.isFinite(t.scaleX) && t.scaleX !== pre.transformScaleX) obj.scaleX = t.scaleX;
+        if (Number.isFinite(t.scaleY) && t.scaleY !== pre.transformScaleY) obj.scaleY = t.scaleY;
         // Keep both in sync
         t.x = obj.x;
         t.y = obj.y;
+        t.rotation = obj.rotation;
+        t.scaleX = obj.scaleX;
+        t.scaleY = obj.scaleY;
+        const sprite = (obj.components && obj.components.Sprite) || {};
+        const spriteWidth = Number.isFinite(sprite.width) ? sprite.width : 32;
+        const spriteHeight = Number.isFinite(sprite.height) ? sprite.height : 32;
+        const scaleX = Number.isFinite(obj.scaleX) ? obj.scaleX : 1;
+        const scaleY = Number.isFinite(obj.scaleY) ? obj.scaleY : 1;
+        obj.width = spriteWidth * scaleX;
+        obj.height = spriteHeight * scaleY;
       });
 
       resolveCellCollisions(state);
+      state.gameObjects.forEach((obj) => {
+        const t = obj.components && obj.components.Transform;
+        if (!t) return;
+        t.x = obj.x;
+        t.y = obj.y;
+      });
+      syncObjectSpatialIndex(state.objectSpatialIndex, state.gameObjects);
+      if (state.particleSystem) state.particleSystem.update(dt, state.gameObjects);
 
       // Render
       const camera = resolvePlayCamera(state);
@@ -675,16 +930,38 @@ export function usePlayMode(project, onLog) {
       return;
     }
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas) {
+      if (state && state._debug && !state._debug.missingCanvasLogged) {
+        state._debug.missingCanvasLogged = true;
+        onLog({
+          type: 'warn',
+          message: `Play render skipped | active canvas missing | scene ${state.activeSceneId} | render ${state.renderMode}`,
+          time: new Date().toLocaleTimeString(),
+        });
+      }
+      return;
+    }
+    if (state && state._debug) state._debug.missingCanvasLogged = false;
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
     const h = canvas.height;
+    const renderView = getPlayRenderView(state);
+    const blankScene = isPlaySceneBlank(state);
 
+    ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = '#0b1220';
+    if (blankScene) {
+      const bg = ctx.createLinearGradient(0, 0, 0, h);
+      bg.addColorStop(0, '#102033');
+      bg.addColorStop(1, '#182f45');
+      ctx.fillStyle = bg;
+    } else {
+      ctx.fillStyle = '#0b1220';
+    }
     ctx.fillRect(0, 0, w, h);
     ctx.save();
-    ctx.translate(-(state.viewX || 0), -(state.viewY || 0));
+    ctx.translate(-renderView.x, -renderView.y);
+    renderPlayWorldGuides(ctx, state, w, h, { layer: 'background' });
 
     // World
     const world = state.world;
@@ -726,44 +1003,26 @@ export function usePlayMode(project, onLog) {
           for (const entry of entries) {
             const px = entry.x * CELL_SIZE;
             const py = entry.y * CELL_SIZE;
-            let drawn = false;
-            const imgAssetId = entry.type.imageAssetId;
-            if (imgAssetId && state.assetById) {
-              const asset = state.assetById.get(imgAssetId);
-              const src = asset && (asset.previewUrl || asset.url || asset.src);
-              if (src) {
-                if (!imageCacheRef.current.has(src)) {
-                  const img = new Image();
-                  img.src = src;
-                  imageCacheRef.current.set(src, img);
-                }
-                const img = imageCacheRef.current.get(src);
-                if (img && img.complete && img.naturalWidth > 0) {
-                  ctx.drawImage(img, px, py, CELL_SIZE, CELL_SIZE);
-                  drawn = true;
-                }
-              }
-            }
-            if (!drawn) {
-              ctx.fillStyle = entry.type.color || '#334155';
-              ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
-            }
+            renderPlayWorldCell(ctx, state, imageCacheRef.current, entry, px, py);
           }
         }
       }
     }
 
+    renderPlayWorldElements(ctx, state);
+
     // Objects
-    const proj = state.projectSnapshot || {};
-    const objectLayers = ((proj.layers && proj.layers.objects) || [])
-      .filter((layer) => layer.visible !== false)
-      .sort((a, b) => (a.order || 0) - (b.order || 0));
-    state.gameObjects.slice().sort((a, b) => {
+    const visibleObjects = queryObjectSpatialIndex(
+      state.objectSpatialIndex,
+      (state.viewX || 0) - PLAY_OBJECT_CULL_MARGIN,
+      (state.viewY || 0) - PLAY_OBJECT_CULL_MARGIN,
+      (state.viewX || 0) + w + PLAY_OBJECT_CULL_MARGIN,
+      (state.viewY || 0) + h + PLAY_OBJECT_CULL_MARGIN,
+    );
+    visibleObjects.sort((a, b) => {
       const ar = (a.components && a.components.Render) || {};
       const br = (b.components && b.components.Render) || {};
-      const ao = objectLayers.find((l) => l.id === ar.layerId);
-      const bo = objectLayers.find((l) => l.id === br.layerId);
-      const layerDelta = ((ao && ao.order) || 0) - ((bo && bo.order) || 0);
+      const layerDelta = (state.objectLayerOrder.get(ar.layerId) || 0) - (state.objectLayerOrder.get(br.layerId) || 0);
       if (layerDelta !== 0) return layerDelta;
       return (ar.zIndex || 0) - (br.zIndex || 0);
     }).forEach(obj => {
@@ -781,17 +1040,23 @@ export function usePlayMode(project, onLog) {
       
       let drawn = false;
       const frameIds = Array.isArray(sprite.frameAssetIds) ? sprite.frameAssetIds : [];
-      const frameId = frameIds.length > 0
-        ? frameIds[Math.floor(state.elapsed * (sprite.fps || 8)) % frameIds.length]
-        : sprite.assetId;
+      let frameId;
+      if (typeof obj._frameIndex === 'number' && frameIds.length > 0) {
+        frameId = frameIds[Math.min(obj._frameIndex, frameIds.length - 1)];
+      } else if (frameIds.length > 0) {
+        frameId = frameIds[Math.floor(state.elapsed * (sprite.fps || 8)) % frameIds.length];
+      } else {
+        frameId = sprite.assetId;
+      }
       const asset = frameId ? state.assetById.get(frameId) : null;
       const sourceAsset = asset && asset.sourceAssetId ? state.assetById.get(asset.sourceAssetId) : null;
       const src = (sourceAsset && (sourceAsset.previewUrl || sourceAsset.url || sourceAsset.src))
         || (asset && (asset.previewUrl || asset.url || asset.src));
       
       ctx.save();
-      ctx.translate(obj.x + w / 2, obj.y + h / 2);
+      ctx.translate(Math.round(obj.x + w / 2), Math.round(obj.y + h / 2));
       ctx.rotate((rotation * Math.PI) / 180);
+      ctx.scale(scaleX, scaleY);
       
       if (src) {
         if (!imageCacheRef.current.has(src)) {
@@ -823,14 +1088,148 @@ export function usePlayMode(project, onLog) {
     */
     });
 
-    ctx.restore();
-    renderFrame2DLighting(ctx, state, w, h);
+    if (state.particleSystem) state.particleSystem.renderWorld(ctx);
 
-    // HUD
+    ctx.restore();
+    renderFrame2DLighting(ctx, state, w, h, renderView);
+    if (state.particleSystem) state.particleSystem.renderScreen(ctx);
+    ctx.save();
+    ctx.translate(-renderView.x, -renderView.y);
+    renderPlayWorldGuides(ctx, state, w, h, { layer: 'foreground' });
+    ctx.restore();
+    renderPlayBlankStageOverlay(ctx, state, w, h);
+    renderPlayDebugHud(ctx, state, w, h, resolvePlayCamera(state));
+  }
+
+  function renderPlayWorldGuides(ctx, state, viewWidth, viewHeight, options = {}) {
+    const metrics = resolveWorldMetrics(state && state.world, CELL_SIZE);
+    if (!metrics) return;
+    const layer = options.layer || 'background';
+    const world = state && state.world;
+    const blankScene = isPlaySceneBlank(state);
+
+    const viewX = Number.isFinite(state && state.viewX) ? state.viewX : 0;
+    const viewY = Number.isFinite(state && state.viewY) ? state.viewY : 0;
+    const cellMinX = Math.max(metrics.offsetX, Math.floor(viewX / CELL_SIZE) - 1);
+    const cellMinY = Math.max(metrics.offsetY, Math.floor(viewY / CELL_SIZE) - 1);
+    const cellMaxX = Math.min(metrics.offsetX + metrics.cols, Math.ceil((viewX + viewWidth) / CELL_SIZE) + 1);
+    const cellMaxY = Math.min(metrics.offsetY + metrics.rows, Math.ceil((viewY + viewHeight) / CELL_SIZE) + 1);
+
+    ctx.save();
+    if (layer === 'background') {
+      ctx.fillStyle = blankScene ? 'rgba(125, 211, 252, 0.12)' : 'rgba(30, 41, 59, 0.45)';
+      ctx.fillRect(metrics.minX, metrics.minY, metrics.width, metrics.height);
+      for (let cellY = cellMinY; cellY < cellMaxY; cellY += 1) {
+        for (let cellX = cellMinX; cellX < cellMaxX; cellX += 1) {
+          const cell = readWorldCell(world, cellX, cellY);
+          if (normalizeCellTypeId(cell) !== 'empty') continue;
+          ctx.fillStyle = blankScene
+            ? (((cellX + cellY) % 2 === 0) ? 'rgba(186, 230, 253, 0.18)' : 'rgba(125, 211, 252, 0.11)')
+            : (((cellX + cellY) % 2 === 0) ? 'rgba(71, 85, 105, 0.18)' : 'rgba(51, 65, 85, 0.1)');
+          ctx.fillRect(cellX * CELL_SIZE, cellY * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+        }
+      }
+    } else {
+      ctx.fillStyle = blankScene ? 'rgba(248, 250, 252, 0.035)' : 'rgba(15, 23, 42, 0.12)';
+      ctx.fillRect(metrics.minX, metrics.minY, metrics.width, metrics.height);
+    }
+    ctx.strokeStyle = blankScene
+      ? (layer === 'background' ? 'rgba(125, 211, 252, 0.82)' : 'rgba(250, 250, 250, 0.96)')
+      : (layer === 'background' ? 'rgba(148, 163, 184, 0.52)' : 'rgba(226, 232, 240, 0.92)');
+    ctx.lineWidth = layer === 'background' ? (blankScene ? 1.5 : 1) : (blankScene ? 2.5 : 2);
+    ctx.setLineDash(layer === 'background' ? [10, 6] : [14, 8]);
+    ctx.strokeRect(metrics.minX + 0.5, metrics.minY + 0.5, Math.max(0, metrics.width - 1), Math.max(0, metrics.height - 1));
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = blankScene
+      ? (layer === 'background' ? 'rgba(186, 230, 253, 0.26)' : 'rgba(226, 232, 240, 0.42)')
+      : (layer === 'background' ? 'rgba(71, 85, 105, 0.35)' : 'rgba(148, 163, 184, 0.32)');
+    ctx.lineWidth = 1;
+    for (let cellX = cellMinX; cellX <= cellMaxX; cellX += 1) {
+      const x = cellX * CELL_SIZE;
+      ctx.beginPath();
+      ctx.moveTo(x, metrics.minY);
+      ctx.lineTo(x, metrics.maxY);
+      ctx.stroke();
+    }
+    for (let cellY = cellMinY; cellY <= cellMaxY; cellY += 1) {
+      const y = cellY * CELL_SIZE;
+      ctx.beginPath();
+      ctx.moveTo(metrics.minX, y);
+      ctx.lineTo(metrics.maxX, y);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = layer === 'background' ? 'rgba(250, 204, 21, 0.72)' : 'rgba(250, 204, 21, 0.95)';
+    ctx.lineWidth = layer === 'background' ? 2 : 3;
+    ctx.beginPath();
+    ctx.moveTo(-12, 0);
+    ctx.lineTo(12, 0);
+    ctx.moveTo(0, -12);
+    ctx.lineTo(0, 12);
+    ctx.stroke();
+    if (layer === 'foreground') {
+      ctx.fillStyle = '#fde68a';
+      ctx.font = '12px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`World ${metrics.cols}x${metrics.rows}`, metrics.minX + 8, metrics.minY + 18);
+      const visibleObjects = getVisiblePlayObjectCount(state);
+      const hasFilledCells = hasPlayFilledCells(state);
+      const worldElementCount = getPlayWorldElements(state).length;
+      if (visibleObjects === 0 && !hasFilledCells && worldElementCount === 0) {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 20px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Empty Scene', metrics.minX + (metrics.width * 0.5), metrics.minY + (metrics.height * 0.5));
+        ctx.font = '12px sans-serif';
+        ctx.fillText('World guides are shown by the engine fallback renderer.', metrics.minX + (metrics.width * 0.5), metrics.minY + (metrics.height * 0.5) + 20);
+      }
+    }
+    ctx.restore();
+  }
+
+  function renderPlayDebugHud(ctx, state, width, height, camera) {
+    const metrics = resolveWorldMetrics(state && state.world, CELL_SIZE);
+    const scene = resolveRuntimeScene(state);
+    const lighting = normalizePlaySceneLighting(state && state.sceneLighting);
+    const activeLights = getPlayActiveLights(state);
+    const worldElementCount = getPlayWorldElements(state).length;
+    const visibleObjects = getVisiblePlayObjectCount(state);
+    const filledCellChunks = state && state.worldSparse && state.worldSparse.chunks ? state.worldSparse.chunks.size : 0;
+    const lines = [
+      `PLAY | ${scene.name || scene.id} | ${(state && state.renderMode) === PLAY_RENDER_MODE_WEBGL_3D ? '3D' : '2D'} | ${state && Number.isFinite(state.elapsed) ? state.elapsed.toFixed(1) : '0.0'}s`,
+      metrics
+        ? `World ${metrics.cols}x${metrics.rows} cells | ${Math.round(metrics.width)}x${Math.round(metrics.height)} px | offset ${metrics.offsetX}, ${metrics.offsetY}`
+        : 'World unavailable',
+      `Objects ${state && Array.isArray(state.gameObjects) ? state.gameObjects.length : 0} total | ${visibleObjects} visible | elements ${worldElementCount} | filled cell chunks ${filledCellChunks}`,
+      `View ${Math.round(state && state.viewX || 0)}, ${Math.round(state && state.viewY || 0)} | canvas ${width}x${height}`,
+      `Camera ${camera && camera.source === 'object' ? 'scene object' : 'engine fallback'}${camera && camera.objectId ? ` (${camera.objectId})` : ''} | target ${camera && camera.targetObjectId ? camera.targetObjectId : 'None'}`,
+      `Lighting ${lighting.enabled ? 'ON' : 'OFF'} | ${lighting.mode} | active lights ${activeLights.length} | overlay ${Math.round((lighting.overlayOpacity || 0) * 100)}%`,
+    ];
+
+    if (visibleObjects === 0 && filledCellChunks === 0 && worldElementCount === 0) {
+      lines.push('Empty scene: engine world guides and fallback camera are active.');
+    }
+    if (lighting.enabled && activeLights.length === 0) {
+      lines.push('Lighting warning: no active light emitters are affecting the scene.');
+    }
+
+    const boxWidth = 430;
+    const lineHeight = 16;
+    const boxHeight = 14 + (lines.length * lineHeight);
+    ctx.save();
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+    ctx.fillRect(10, 10, boxWidth, boxHeight);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(10.5, 10.5, boxWidth - 1, boxHeight - 1);
     ctx.fillStyle = '#e2e8f0';
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText(`PLAY MODE | ${state.elapsed.toFixed(1)}s`, 8, 16);
+    lines.forEach((line, index) => {
+      ctx.fillText(line, 18, 28 + (index * lineHeight));
+    });
+    ctx.restore();
   }
 
   function renderFrame3D(state) {
@@ -850,14 +1249,13 @@ export function usePlayMode(project, onLog) {
   const h = canvas.height || 540;
   const camera = state.render3D.camera || {};
   const sceneLighting = normalizePlaySceneLighting(state && state.sceneLighting);
-  const clear = parseHexColor(
-    sceneLighting.enabled
-      ? sceneLighting.fogColor
-      : ((state.render3D.options && state.render3D.options.clearColor) || '#07111d'),
-    [7, 17, 29],
-  );
-  const fogColor = parseHexColor(sceneLighting.fogColor || '#07111d', [7, 17, 29]);
-  const fogDensity = sceneLighting.enabled ? clamp01(sceneLighting.fogDensity) : 0.65;
+  const lightingPalette = resolvePlayLightingPalette(sceneLighting);
+  const defaultClear = parseHexColor((state.render3D.options && state.render3D.options.clearColor) || '#07111d', [7, 17, 29]);
+  const fogColor = lightingPalette.fogRgb;
+  const clear = sceneLighting.enabled
+    ? mixRgb(defaultClear, fogColor, 0.78 + (sceneLighting.fogBoost * 0.18))
+    : defaultClear;
+  const fogDensity = sceneLighting.enabled ? clamp01(sceneLighting.fogDensity + (sceneLighting.fogBoost * 0.28)) : 0.65;
   const eye = [
     Number.isFinite(camera.x) ? camera.x : CELL_SIZE * 1.5,
       Number.isFinite(camera.y) ? camera.y : CELL_SIZE * 0.72,
@@ -894,15 +1292,64 @@ export function usePlayMode(project, onLog) {
 
   // Key tracking
   useEffect(() => {
-    const handleDown = (e) => keysRef.current.add(e.keyCode);
-    const handleUp = (e) => keysRef.current.delete(e.keyCode);
+    if (!isPlaying) return;
+    const gameKeys = new Set([16, 32, 37, 38, 39, 40, 65, 68, 69, 83, 87]);
+    const handleDown = (e) => {
+      if (e.ctrlKey || e.metaKey || isEditableTarget(e.target) || e.target.closest?.('dialog')) return;
+      const code = resolvePlayKeyCode(e);
+      if (code) keysRef.current.add(code);
+      if (gameKeys.has(code)) e.preventDefault();
+    };
+    const handleUp = (e) => {
+      const code = resolvePlayKeyCode(e);
+      if (code) keysRef.current.delete(code);
+      if (gameKeys.has(code) && !isEditableTarget(e.target)) e.preventDefault();
+    };
+    const clearKeys = () => keysRef.current.clear();
+    const focusCanvas = (event) => {
+      const canvas = canvasRef.current;
+      if (!canvas || event.target !== canvas) return;
+      try {
+        canvas.focus({ preventScroll: true });
+      } catch (_err) {
+        canvas.focus();
+      }
+    };
     window.addEventListener('keydown', handleDown);
     window.addEventListener('keyup', handleUp);
+    window.addEventListener('blur', clearKeys);
+    document.addEventListener('visibilitychange', clearKeys);
+    window.addEventListener('pointerdown', focusCanvas);
     return () => {
+      clearKeys();
       window.removeEventListener('keydown', handleDown);
       window.removeEventListener('keyup', handleUp);
+      window.removeEventListener('blur', clearKeys);
+      document.removeEventListener('visibilitychange', clearKeys);
+      window.removeEventListener('pointerdown', focusCanvas);
     };
-  }, []);
+  }, [isPlaying]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state || !state.running) return;
+    syncCanvasMode(state.renderMode);
+    const canvas = canvasRef.current;
+    const mode = state.renderMode === PLAY_RENDER_MODE_WEBGL_3D ? '3d' : '2d';
+    const signature = canvas
+      ? `${mode}:${canvas.width}x${canvas.height}:${canvas.dataset.kozPlayActive || 'unknown'}`
+      : `${mode}:missing`;
+    if (state._debug && state._debug.canvasSignature !== signature) {
+      state._debug.canvasSignature = signature;
+      onLog({
+        type: canvas ? 'info' : 'warn',
+        message: canvas
+          ? `Play canvas attached | mode ${mode} | size ${canvas.width}x${canvas.height} | active ${canvas.dataset.kozPlayActive || 'unknown'}`
+          : `Play canvas missing after mount sync | mode ${mode}`,
+        time: new Date().toLocaleTimeString(),
+      });
+    }
+  });
 
   return { canvasRef, canvas2dRef, canvas3dRef, uiRootRef, isPlaying, start, stop, execute };
 }
@@ -939,6 +1386,17 @@ function createInitialPlay3DState(state) {
       eyeHeight: CELL_SIZE * 0.72,
     },
   };
+}
+
+function buildPlayObjectLayerOrder(project) {
+  const order = new Map();
+  ((((project && project.layers) || {}).objects) || [])
+    .filter((layer) => layer && layer.visible !== false)
+    .sort((a, b) => (a.order || 0) - (b.order || 0))
+    .forEach((layer, index) => {
+      if (layer && layer.id) order.set(layer.id, Number.isFinite(layer.order) ? layer.order : index);
+    });
+  return order;
 }
 
 function createPlayWorldApi(projectSnapshot, state, metrics) {
@@ -1039,10 +1497,43 @@ function shadeRgb(rgb, factor) {
   return rgb.map((value) => Math.max(0, Math.min(255, Math.round(value * factor))));
 }
 
+function mixRgb(from, to, amount) {
+  const t = clamp01(amount);
+  return [
+    Math.round(from[0] + ((to[0] - from[0]) * t)),
+    Math.round(from[1] + ((to[1] - from[1]) * t)),
+    Math.round(from[2] + ((to[2] - from[2]) * t)),
+  ];
+}
+
+function desaturateRgb(rgb, amount) {
+  const gray = Math.round((rgb[0] * 0.299) + (rgb[1] * 0.587) + (rgb[2] * 0.114));
+  return mixRgb(rgb, [gray, gray, gray], amount);
+}
+
+function normalizeLightingMode(value, fallback = LIGHTING_MODE_PIXEL) {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (mode === LIGHTING_MODE_SOFT) return LIGHTING_MODE_SOFT;
+  if (mode === LIGHTING_MODE_PIXEL || mode === 'crisp' || mode === 'hard') return LIGHTING_MODE_PIXEL;
+  return fallback;
+}
+
+function normalizeLightingColorPreset(value, fallback = LIGHTING_COLOR_PRESET_NONE) {
+  const preset = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return LIGHTING_COLOR_PRESETS.has(preset) ? preset : fallback;
+}
+
 function normalizePlaySceneLighting(lighting) {
   const source = lighting && typeof lighting === 'object' ? lighting : {};
   return {
     enabled: source.enabled === true,
+    mode: normalizeLightingMode(source.mode, DEFAULT_SCENE_LIGHTING.mode),
+    flicker: source.flicker === true,
+    volumetric: source.volumetric === true,
+    fogBoost: clamp01(source.fogBoost ?? DEFAULT_SCENE_LIGHTING.fogBoost),
+    dither: source.dither === true,
+    vignette: clamp01(source.vignette ?? DEFAULT_SCENE_LIGHTING.vignette),
+    colorPreset: normalizeLightingColorPreset(source.colorPreset, DEFAULT_SCENE_LIGHTING.colorPreset),
     ambientColor: typeof source.ambientColor === 'string' && source.ambientColor ? source.ambientColor : DEFAULT_SCENE_LIGHTING.ambientColor,
     ambientIntensity: clamp01(source.ambientIntensity ?? DEFAULT_SCENE_LIGHTING.ambientIntensity),
     overlayOpacity: clamp01(source.overlayOpacity ?? DEFAULT_SCENE_LIGHTING.overlayOpacity),
@@ -1056,12 +1547,66 @@ function getPlayLightingManagerObject(state) {
   return objects.find((obj) => obj && obj.components && obj.components.LightingManager) || null;
 }
 
+function getPlayRenderView(state) {
+  return {
+    x: Math.round(Number.isFinite(state && state.viewX) ? state.viewX : 0),
+    y: Math.round(Number.isFinite(state && state.viewY) ? state.viewY : 0),
+  };
+}
+
+function ensurePlayLightingSurface(state, width, height) {
+  if (!state || typeof document === 'undefined') return null;
+  let canvas = state.lightingCanvas;
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    state.lightingCanvas = canvas;
+    state.lightingCtx = null;
+  }
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  let ctx = state.lightingCtx;
+  if (!ctx) {
+    ctx = canvas.getContext('2d');
+    state.lightingCtx = ctx;
+  }
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = false;
+  return { canvas, ctx };
+}
+
+function ensurePlayLightingPattern(state, overlayCtx) {
+  if (!state || !overlayCtx || typeof document === 'undefined') return null;
+  if (!state.lightingPatternCanvas) {
+    const patternCanvas = document.createElement('canvas');
+    patternCanvas.width = 4;
+    patternCanvas.height = 4;
+    const patternCtx = patternCanvas.getContext('2d');
+    if (!patternCtx) return null;
+    patternCtx.clearRect(0, 0, 4, 4);
+    patternCtx.fillStyle = 'rgba(255, 255, 255, 1)';
+    patternCtx.fillRect(0, 0, 1, 1);
+    patternCtx.fillRect(2, 0, 1, 1);
+    patternCtx.fillRect(1, 1, 1, 1);
+    patternCtx.fillRect(3, 1, 1, 1);
+    patternCtx.fillRect(0, 2, 1, 1);
+    patternCtx.fillRect(2, 2, 1, 1);
+    patternCtx.fillRect(1, 3, 1, 1);
+    patternCtx.fillRect(3, 3, 1, 1);
+    state.lightingPatternCanvas = patternCanvas;
+    state.lightingPattern = null;
+  }
+  if (!state.lightingPattern) {
+    state.lightingPattern = overlayCtx.createPattern(state.lightingPatternCanvas, 'repeat');
+  }
+  return state.lightingPattern;
+}
+
 function resolvePlayLightingSettings(state, sceneLike = null) {
   const managerObject = getPlayLightingManagerObject(state);
   if (managerObject && managerObject.components && managerObject.components.LightingManager) {
     return normalizePlaySceneLighting(managerObject.components.LightingManager);
   }
-  return normalizePlaySceneLighting(sceneLike && sceneLike.lighting);
+  return normalizePlaySceneLighting(null);
 }
 
 function normalizePlayLightComponent(light) {
@@ -1081,6 +1626,85 @@ function normalizePlayLightComponent(light) {
 function rgbaString(rgb, alpha = 1) {
   const a = clamp01(alpha);
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a})`;
+}
+
+function hashLightingKey(value) {
+  const text = String(value || '');
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = ((hash * 31) + text.charCodeAt(index)) >>> 0;
+  }
+  return hash;
+}
+
+function getLightingPresetProfile(preset) {
+  return LIGHTING_COLOR_PRESET_PROFILES[normalizeLightingColorPreset(preset)] || null;
+}
+
+function tintLightingRgb(rgb, targetRgb, mix, desaturateAmount = 0) {
+  let next = Array.isArray(targetRgb) ? mixRgb(rgb, targetRgb, mix) : rgb.slice();
+  if (desaturateAmount > 0) next = desaturateRgb(next, desaturateAmount);
+  return next;
+}
+
+function resolvePlayLightingPalette(lighting) {
+  const normalized = normalizePlaySceneLighting(lighting);
+  const preset = getLightingPresetProfile(normalized.colorPreset);
+  const desaturateAmount = preset ? clamp01(preset.desaturate || 0) : 0;
+  const ambientRgb = parseHexColor(normalized.ambientColor, [11, 18, 32]);
+  const fogRgb = parseHexColor(normalized.fogColor, [7, 17, 29]);
+  return {
+    ambientRgb: preset ? tintLightingRgb(ambientRgb, preset.ambientRgb, preset.ambientMix, desaturateAmount) : ambientRgb,
+    fogRgb: preset ? tintLightingRgb(fogRgb, preset.fogRgb, preset.fogMix, desaturateAmount) : fogRgb,
+    preset,
+    desaturateAmount,
+  };
+}
+
+function resolvePlayLightRenderRgb(lightRgb, lightingPalette) {
+  if (!lightingPalette || !lightingPalette.preset) return lightRgb.slice();
+  return tintLightingRgb(
+    lightRgb,
+    lightingPalette.preset.lightRgb,
+    lightingPalette.preset.lightMix,
+    lightingPalette.desaturateAmount,
+  );
+}
+
+function resolvePlayLightFlicker(light, lighting, elapsedSeconds = 0) {
+  if (!lighting || !lighting.flicker) {
+    return {
+      intensity: light.intensity,
+      radius: light.radius,
+      worldY: light.worldY,
+    };
+  }
+  const seed = (hashLightingKey(light.id) % 1024) / 1024;
+  const t = Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0;
+  const waveA = Math.sin((t * 11.5) + (seed * Math.PI * 2));
+  const waveB = Math.sin((t * 23.75) + (seed * 17.37));
+  const pulse = (waveA * 0.58) + (waveB * 0.42);
+  const intensityScale = 0.9 + (pulse * 0.11);
+  const radiusScale = 0.94 + (pulse * 0.08);
+  return {
+    intensity: clamp01(light.intensity * intensityScale),
+    radius: Math.max(8, light.radius * radiusScale),
+    worldY: light.worldY + (waveB * Math.max(1, light.radius) * 0.015),
+  };
+}
+
+function getPlayRenderLights(state, lighting, lightingPalette = resolvePlayLightingPalette(lighting)) {
+  const elapsedSeconds = Number.isFinite(state && state.elapsed) ? state.elapsed : 0;
+  return getPlayActiveLights(state).map((light) => {
+    const flicker = resolvePlayLightFlicker(light, lighting, elapsedSeconds);
+    return {
+      ...light,
+      rgb: resolvePlayLightRenderRgb(light.rgb, lightingPalette),
+      intensity: flicker.intensity,
+      radius: flicker.radius,
+      worldY: flicker.worldY,
+    };
+  });
 }
 
 function resolvePlayLightAnchor(obj, light) {
@@ -1117,9 +1741,129 @@ function getPlayActiveLights(state) {
   }).filter(Boolean);
 }
 
+function getPlayWorldElements(state) {
+  const world = state && state.world;
+  if (!world || !Array.isArray(world.elements)) return [];
+  return world.elements.filter(Boolean);
+}
+
+function getVisiblePlayObjectCount(state) {
+  return Array.isArray(state && state.gameObjects)
+    ? state.gameObjects.filter((obj) => !obj || !obj.components || !obj.components.Render || obj.components.Render.visible !== false).length
+    : 0;
+}
+
+function hasPlayFilledCells(state) {
+  return !!(state && state.worldSparse && state.worldSparse.chunks && state.worldSparse.chunks.size > 0);
+}
+
+function isPlaySceneBlank(state) {
+  return getVisiblePlayObjectCount(state) === 0 && !hasPlayFilledCells(state) && getPlayWorldElements(state).length === 0;
+}
+
+function renderPlayWorldCell(ctx, state, imageCache, entry, px, py) {
+  let drawn = false;
+  const imgAssetId = entry.type.imageAssetId;
+  if (imgAssetId && state.assetById) {
+    const asset = state.assetById.get(imgAssetId);
+    const src = asset && (asset.previewUrl || asset.url || asset.src);
+    if (src) {
+      if (!imageCache.has(src)) {
+        const img = new Image();
+        img.src = src;
+        imageCache.set(src, img);
+      }
+      const img = imageCache.get(src);
+      if (img && img.complete && img.naturalWidth > 0) {
+        ctx.drawImage(img, px, py, CELL_SIZE, CELL_SIZE);
+        drawn = true;
+      }
+    }
+  }
+  if (!drawn) {
+    ctx.fillStyle = entry.type.color || '#475569';
+    ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.fillRect(px + 1, py + 1, CELL_SIZE - 2, 3);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+    ctx.fillRect(px + 1, py + CELL_SIZE - 4, CELL_SIZE - 2, 3);
+  }
+  ctx.strokeStyle = entry.type.collision ? 'rgba(248, 250, 252, 0.42)' : 'rgba(226, 232, 240, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(px + 0.5, py + 0.5, CELL_SIZE - 1, CELL_SIZE - 1);
+}
+
+function renderPlayWorldElements(ctx, state) {
+  const elements = getPlayWorldElements(state);
+  if (elements.length === 0) return;
+  ctx.save();
+  elements.forEach((el) => {
+    const cellX = Number.isFinite(el && el.x) ? el.x : null;
+    const cellY = Number.isFinite(el && el.y) ? el.y : null;
+    if (!Number.isFinite(cellX) || !Number.isFinite(cellY)) return;
+    const px = cellX * CELL_SIZE;
+    const py = cellY * CELL_SIZE;
+    const kind = String((el && el.kind) || 'element').trim();
+    const badge = kind ? kind[0].toUpperCase() : 'E';
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.92)';
+    ctx.fillRect(px + 2, py + 2, CELL_SIZE - 4, CELL_SIZE - 4);
+    ctx.strokeStyle = 'rgba(255, 251, 235, 0.95)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(px + 2.5, py + 2.5, CELL_SIZE - 5, CELL_SIZE - 5);
+    ctx.fillStyle = '#fff7ed';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(badge, px + (CELL_SIZE * 0.5), py + (CELL_SIZE * 0.5) + 4);
+  });
+  ctx.restore();
+}
+
+function renderPlayBlankStageOverlay(ctx, state, width, height) {
+  if (!isPlaySceneBlank(state)) return;
+  const centerX = width * 0.5;
+  const centerY = height * 0.5;
+  const panelWidth = Math.min(420, Math.max(260, width - 48));
+  const panelHeight = 78;
+  const panelX = Math.round(centerX - (panelWidth * 0.5));
+  const panelY = Math.round(centerY - (panelHeight * 0.5));
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(125, 211, 252, 0.52)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([12, 8]);
+  ctx.strokeRect(20.5, 20.5, Math.max(0, width - 41), Math.max(0, height - 41));
+  ctx.setLineDash([]);
+
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(centerX - 22, centerY);
+  ctx.lineTo(centerX + 22, centerY);
+  ctx.moveTo(centerX, centerY - 22);
+  ctx.lineTo(centerX, centerY + 22);
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+  ctx.fillRect(panelX, panelY, panelWidth, panelHeight);
+  ctx.strokeStyle = 'rgba(125, 211, 252, 0.7)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(panelX + 0.5, panelY + 0.5, panelWidth - 1, panelHeight - 1);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Blank World', centerX, panelY + 30);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('The engine fallback renderer is active.', centerX, panelY + 51);
+  ctx.fillText('Paint tiles, place objects, or add elements to populate the scene.', centerX, panelY + 67);
+  ctx.restore();
+}
+
 function buildPlayLightingSignature(state) {
   const lighting = normalizePlaySceneLighting(state && state.sceneLighting);
-  const lights = getPlayActiveLights(state)
+  const lightingPalette = resolvePlayLightingPalette(lighting);
+  const lights = getPlayRenderLights(state, lighting, lightingPalette)
     .map((light) => [
       light.id,
       Math.round(light.worldX * 10) / 10,
@@ -1133,11 +1877,19 @@ function buildPlayLightingSignature(state) {
     .sort();
   return JSON.stringify({
     enabled: lighting.enabled,
+    mode: lighting.mode,
+    flicker: lighting.flicker,
+    volumetric: lighting.volumetric,
+    fogBoost: lighting.fogBoost,
+    dither: lighting.dither,
+    vignette: lighting.vignette,
+    colorPreset: lighting.colorPreset,
     ambientColor: lighting.ambientColor,
     ambientIntensity: lighting.ambientIntensity,
     overlayOpacity: lighting.overlayOpacity,
     fogColor: lighting.fogColor,
     fogDensity: lighting.fogDensity,
+    animationTick: lighting.flicker ? Math.floor((Number.isFinite(state && state.elapsed) ? state.elapsed : 0) * 8) : 0,
     lights,
   });
 }
@@ -1150,10 +1902,10 @@ function computePlayLightStrength(distance, radius, intensity, falloff) {
   return clamp01(intensity) * Math.pow(remaining, exponent);
 }
 
-function applyPlay3DLighting(baseRgb, samplePoint, sceneLighting, lights) {
+function applyPlay3DLighting(baseRgb, samplePoint, sceneLighting, lights, lightingPalette = resolvePlayLightingPalette(sceneLighting)) {
   const lighting = normalizePlaySceneLighting(sceneLighting);
   if (!lighting.enabled) return baseRgb.slice();
-  const ambientRgb = parseHexColor(lighting.ambientColor, [11, 18, 32]);
+  const ambientRgb = lightingPalette.ambientRgb;
   const ambient = clamp01(lighting.ambientIntensity);
   const next = [
     baseRgb[0] * (0.18 + ambient * 0.82) + ambientRgb[0] * (1 - ambient) * 0.08,
@@ -1175,49 +1927,139 @@ function applyPlay3DLighting(baseRgb, samplePoint, sceneLighting, lights) {
   return next.map((value) => Math.max(0, Math.min(255, Math.round(value))));
 }
 
-function renderFrame2DLighting(ctx, state, width, height) {
+function applyPlayLightingDither(overlayCtx, state, width, height, strength) {
+  const pattern = ensurePlayLightingPattern(state, overlayCtx);
+  if (!pattern) return;
+  overlayCtx.save();
+  overlayCtx.globalCompositeOperation = 'destination-out';
+  overlayCtx.globalAlpha = clamp01(strength);
+  overlayCtx.fillStyle = pattern;
+  overlayCtx.fillRect(0, 0, width, height);
+  overlayCtx.restore();
+}
+
+function applyPlayLightingVignette(overlayCtx, lightingPalette, width, height, strength) {
+  if (strength <= 0) return;
+  const vignette = overlayCtx.createRadialGradient(
+    width * 0.5,
+    height * 0.5,
+    Math.max(width, height) * 0.12,
+    width * 0.5,
+    height * 0.5,
+    Math.max(width, height) * 0.72,
+  );
+  vignette.addColorStop(0, rgbaString(lightingPalette.fogRgb, 0));
+  vignette.addColorStop(0.68, rgbaString(lightingPalette.fogRgb, strength * 0.18));
+  vignette.addColorStop(1, rgbaString(lightingPalette.fogRgb, strength * 0.62));
+  overlayCtx.save();
+  overlayCtx.globalCompositeOperation = 'source-over';
+  overlayCtx.fillStyle = vignette;
+  overlayCtx.fillRect(0, 0, width, height);
+  overlayCtx.restore();
+}
+
+function renderFrame2DLighting(ctx, state, width, height, renderView = null) {
   const lighting = normalizePlaySceneLighting(state && state.sceneLighting);
   if (!lighting.enabled) return;
-  const ambientRgb = parseHexColor(lighting.ambientColor, [11, 18, 32]);
-  const lights = getPlayActiveLights(state);
-  const overlayAlpha = clamp01(lighting.overlayOpacity * (1 - (lighting.ambientIntensity * 0.6)));
+  const surface = ensurePlayLightingSurface(state, width, height);
+  if (!surface) return;
+  const overlayCtx = surface.ctx;
+  const lightingPalette = resolvePlayLightingPalette(lighting);
+  const ambientRgb = lightingPalette.ambientRgb;
+  const fogRgb = lightingPalette.fogRgb;
+  const lights = getPlayRenderLights(state, lighting, lightingPalette);
+  const view = renderView || getPlayRenderView(state);
+  const pixelMode = lighting.mode !== LIGHTING_MODE_SOFT;
+  const worldElementCount = getPlayWorldElements(state).length;
+  const visibleObjects = getVisiblePlayObjectCount(state);
+  const hasFilledCells = hasPlayFilledCells(state);
+  const isEffectivelyEmptyScene = lights.length === 0 && visibleObjects === 0 && !hasFilledCells && worldElementCount === 0;
+  const baseOverlayAlpha = clamp01(lighting.overlayOpacity * (1 - (lighting.ambientIntensity * 0.6)));
+  const overlayAlpha = isEffectivelyEmptyScene ? Math.min(baseOverlayAlpha, 0.28) : baseOverlayAlpha;
+  const fogBoostAlpha = clamp01((0.08 + (overlayAlpha * 0.18)) * lighting.fogBoost);
 
-  ctx.save();
-  ctx.fillStyle = rgbaString(ambientRgb, overlayAlpha);
-  ctx.fillRect(0, 0, width, height);
-  if (lights.length > 0) {
-    ctx.globalCompositeOperation = 'destination-out';
-    lights.forEach((light) => {
-      const radius = Math.max(8, light.radius);
-      const sx = light.worldX - (state.viewX || 0);
-      const sy = light.worldY - (state.viewY || 0);
-      const innerRadius = Math.max(0, radius * (0.12 + ((1 - light.falloff) * 0.18)));
-      const alpha = clamp01(0.92 * light.intensity);
-      const cutout = ctx.createRadialGradient(sx, sy, innerRadius, sx, sy, radius);
-      cutout.addColorStop(0, `rgba(0, 0, 0, ${alpha})`);
-      cutout.addColorStop(Math.min(0.68, 0.2 + (light.falloff * 0.48)), `rgba(0, 0, 0, ${alpha * 0.42})`);
-      cutout.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = cutout;
-      ctx.beginPath();
-      ctx.arc(sx, sy, radius, 0, Math.PI * 2);
-      ctx.fill();
-    });
-    ctx.globalCompositeOperation = 'lighter';
-    lights.forEach((light) => {
-      const radius = Math.max(8, light.radius * 0.95);
-      const sx = light.worldX - (state.viewX || 0);
-      const sy = light.worldY - (state.viewY || 0);
-      const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, radius);
-      glow.addColorStop(0, rgbaString(light.rgb, light.intensity * 0.24));
-      glow.addColorStop(0.4, rgbaString(light.rgb, light.intensity * 0.14));
-      glow.addColorStop(1, rgbaString(light.rgb, 0));
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(sx, sy, radius, 0, Math.PI * 2);
-      ctx.fill();
-    });
+  overlayCtx.save();
+  overlayCtx.clearRect(0, 0, width, height);
+  overlayCtx.fillStyle = rgbaString(ambientRgb, overlayAlpha);
+  overlayCtx.fillRect(0, 0, width, height);
+  if (fogBoostAlpha > 0) {
+    overlayCtx.fillStyle = rgbaString(fogRgb, fogBoostAlpha);
+    overlayCtx.fillRect(0, 0, width, height);
   }
-  ctx.restore();
+  if (lights.length > 0) {
+    overlayCtx.globalCompositeOperation = 'destination-out';
+    lights.forEach((light) => {
+      const radius = Math.max(8, pixelMode ? Math.round(light.radius) : light.radius);
+      const sx = pixelMode ? Math.round(light.worldX - view.x) : light.worldX - view.x;
+      const sy = pixelMode ? Math.round(light.worldY - view.y) : light.worldY - view.y;
+      const innerRadius = pixelMode
+        ? Math.max(0, Math.round(radius * 0.5))
+        : Math.max(0, radius * (0.12 + ((1 - light.falloff) * 0.18)));
+      const alpha = clamp01(0.92 * light.intensity);
+      const cutout = overlayCtx.createRadialGradient(sx, sy, innerRadius, sx, sy, radius);
+      cutout.addColorStop(0, `rgba(0, 0, 0, ${alpha})`);
+      if (pixelMode) {
+        cutout.addColorStop(0.42, `rgba(0, 0, 0, ${alpha})`);
+        cutout.addColorStop(0.43, `rgba(0, 0, 0, ${alpha * 0.46})`);
+        cutout.addColorStop(0.72, `rgba(0, 0, 0, ${alpha * 0.46})`);
+        cutout.addColorStop(0.73, 'rgba(0, 0, 0, 0)');
+      } else {
+        cutout.addColorStop(Math.min(0.68, 0.2 + (light.falloff * 0.48)), `rgba(0, 0, 0, ${alpha * 0.42})`);
+      }
+      cutout.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      overlayCtx.fillStyle = cutout;
+      overlayCtx.beginPath();
+      overlayCtx.arc(sx, sy, radius, 0, Math.PI * 2);
+      overlayCtx.fill();
+    });
+    overlayCtx.globalCompositeOperation = 'lighter';
+    lights.forEach((light) => {
+      const radius = Math.max(8, pixelMode ? Math.round(light.radius * 0.9) : light.radius * 0.95);
+      const sx = pixelMode ? Math.round(light.worldX - view.x) : light.worldX - view.x;
+      const sy = pixelMode ? Math.round(light.worldY - view.y) : light.worldY - view.y;
+      const glow = overlayCtx.createRadialGradient(sx, sy, 0, sx, sy, radius);
+      glow.addColorStop(0, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.16 : 0.24)));
+      if (pixelMode) {
+        glow.addColorStop(0.24, rgbaString(light.rgb, light.intensity * 0.16));
+        glow.addColorStop(0.25, rgbaString(light.rgb, light.intensity * 0.08));
+        glow.addColorStop(0.48, rgbaString(light.rgb, light.intensity * 0.08));
+        glow.addColorStop(0.49, rgbaString(light.rgb, 0));
+      } else {
+        glow.addColorStop(0.4, rgbaString(light.rgb, light.intensity * 0.14));
+      }
+      glow.addColorStop(1, rgbaString(light.rgb, 0));
+      overlayCtx.fillStyle = glow;
+      overlayCtx.beginPath();
+      overlayCtx.arc(sx, sy, radius, 0, Math.PI * 2);
+      overlayCtx.fill();
+    });
+    if (lighting.volumetric) {
+      lights.forEach((light) => {
+        const sx = pixelMode ? Math.round(light.worldX - view.x) : light.worldX - view.x;
+        const sy = pixelMode ? Math.round(light.worldY - view.y) : light.worldY - view.y;
+        const beamWidth = Math.max(10, light.radius * 0.58);
+        const beamHeight = Math.max(14, light.radius * 1.25);
+        const beam = overlayCtx.createLinearGradient(sx, sy - (beamHeight * 0.8), sx, sy + (beamHeight * 0.35));
+        beam.addColorStop(0, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.06 : 0.11)));
+        beam.addColorStop(0.55, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.03 : 0.07)));
+        beam.addColorStop(1, rgbaString(light.rgb, 0));
+        overlayCtx.save();
+        overlayCtx.fillStyle = beam;
+        overlayCtx.beginPath();
+        overlayCtx.ellipse(sx, sy - (beamHeight * 0.18), beamWidth, beamHeight, 0, 0, Math.PI * 2);
+        overlayCtx.fill();
+        overlayCtx.restore();
+      });
+    }
+  }
+  overlayCtx.restore();
+  if (lighting.dither) {
+    applyPlayLightingDither(overlayCtx, state, width, height, 0.08 + (lighting.fogBoost * 0.08) + (pixelMode ? 0.02 : 0));
+  }
+  if (lighting.vignette > 0) {
+    applyPlayLightingVignette(overlayCtx, lightingPalette, width, height, lighting.vignette);
+  }
+  ctx.drawImage(surface.canvas, 0, 0, width, height);
 }
 
 function pushColoredQuad(positions, colors, a, b, c, d, rgb) {
@@ -1242,7 +2084,8 @@ function buildPlay3DMesh(state) {
   const render3D = state && state.render3D;
   const options = (render3D && render3D.options) || {};
   const sceneLighting = normalizePlaySceneLighting(state && state.sceneLighting);
-  const activeLights = getPlayActiveLights(state);
+  const lightingPalette = resolvePlayLightingPalette(sceneLighting);
+  const activeLights = getPlayRenderLights(state, sceneLighting, lightingPalette);
   const metrics = resolveWorldMetrics(world, CELL_SIZE);
   if (!metrics) return { positions: new Float32Array(0), colors: new Float32Array(0), farPlane: 600 };
 
@@ -1254,8 +2097,8 @@ function buildPlay3DMesh(state) {
   const minZ = metrics.minY;
   const maxX = metrics.maxX;
   const maxZ = metrics.maxY;
-  const floorLit = applyPlay3DLighting(floorColor, [(minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5], sceneLighting, []);
-  const ceilingLit = applyPlay3DLighting(ceilingColor, [(minX + maxX) * 0.5, wallHeight, (minZ + maxZ) * 0.5], sceneLighting, []);
+  const floorLit = applyPlay3DLighting(floorColor, [(minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5], sceneLighting, [], lightingPalette);
+  const ceilingLit = applyPlay3DLighting(ceilingColor, [(minX + maxX) * 0.5, wallHeight, (minZ + maxZ) * 0.5], sceneLighting, [], lightingPalette);
 
   pushColoredQuad(positions, colors, [minX, 0, minZ], [maxX, 0, minZ], [maxX, 0, maxZ], [minX, 0, maxZ], floorLit);
   pushColoredQuad(positions, colors, [minX, wallHeight, maxZ], [maxX, wallHeight, maxZ], [maxX, wallHeight, minZ], [minX, wallHeight, minZ], ceilingLit);
@@ -1278,7 +2121,7 @@ function buildPlay3DMesh(state) {
           [x1, 0, z0],
           [x1, wallHeight, z0],
           [x0, wallHeight, z0],
-          applyPlay3DLighting(shadeRgb(baseColor, 1), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z0], sceneLighting, activeLights),
+          applyPlay3DLighting(shadeRgb(baseColor, 1), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z0], sceneLighting, activeLights, lightingPalette),
         );
       }
       if (!isCollidableCell(project, readWorldCell(world, x, y + 1))) {
@@ -1289,7 +2132,7 @@ function buildPlay3DMesh(state) {
           [x0, 0, z1],
           [x0, wallHeight, z1],
           [x1, wallHeight, z1],
-          applyPlay3DLighting(shadeRgb(baseColor, 0.82), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z1], sceneLighting, activeLights),
+          applyPlay3DLighting(shadeRgb(baseColor, 0.82), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z1], sceneLighting, activeLights, lightingPalette),
         );
       }
       if (!isCollidableCell(project, readWorldCell(world, x - 1, y))) {
@@ -1300,7 +2143,7 @@ function buildPlay3DMesh(state) {
           [x0, 0, z0],
           [x0, wallHeight, z0],
           [x0, wallHeight, z1],
-          applyPlay3DLighting(shadeRgb(baseColor, 0.7), [x0, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], sceneLighting, activeLights),
+          applyPlay3DLighting(shadeRgb(baseColor, 0.7), [x0, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], sceneLighting, activeLights, lightingPalette),
         );
       }
       if (!isCollidableCell(project, readWorldCell(world, x + 1, y))) {
@@ -1311,7 +2154,7 @@ function buildPlay3DMesh(state) {
           [x1, 0, z1],
           [x1, wallHeight, z1],
           [x1, wallHeight, z0],
-          applyPlay3DLighting(shadeRgb(baseColor, 0.9), [x1, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], sceneLighting, activeLights),
+          applyPlay3DLighting(shadeRgb(baseColor, 0.9), [x1, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], sceneLighting, activeLights, lightingPalette),
         );
       }
     }
@@ -1482,6 +2325,308 @@ function clamp01(value) {
   return Math.max(0, Math.min(1, n));
 }
 
+function slugifyStorageKey(value) {
+  return String(value || 'koz-project')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'koz-project';
+}
+
+function createPlayStorageApi(projectSnapshot) {
+  const prefix = `koz:${slugifyStorageKey(projectSnapshot && projectSnapshot.meta && projectSnapshot.meta.name)}:`;
+  const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+
+  function key(name = 'save_slot') {
+    return `${prefix}${String(name || 'save_slot')}`;
+  }
+
+  return {
+    prefix,
+    key,
+    has(name = 'save_slot') {
+      if (!storage) return false;
+      try {
+        return storage.getItem(key(name)) !== null;
+      } catch (_err) {
+        return false;
+      }
+    },
+    read(name = 'save_slot') {
+      if (!storage) return null;
+      try {
+        return storage.getItem(key(name));
+      } catch (_err) {
+        return null;
+      }
+    },
+    write(name = 'save_slot', value = '') {
+      if (!storage) return null;
+      try {
+        const nextValue = String(value ?? '');
+        storage.setItem(key(name), nextValue);
+        return nextValue;
+      } catch (_err) {
+        return null;
+      }
+    },
+    remove(name = 'save_slot') {
+      if (!storage) return false;
+      try {
+        storage.removeItem(key(name));
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    },
+    load(name = 'save_slot') {
+      const raw = this.read(name);
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw);
+      } catch (_err) {
+        return null;
+      }
+    },
+    save(payload, name = 'save_slot') {
+      const raw = JSON.stringify(payload);
+      this.write(name, raw);
+      return payload;
+    },
+    clear(name = 'save_slot') {
+      return this.remove(name);
+    },
+  };
+}
+
+function createPlayParticleSystem(assetById, imageCacheRef) {
+  const particles = [];
+  const emitterTimers = new Map();
+
+  function resolveObject(target, objects) {
+    if (!target) return null;
+    if (typeof target === 'string') return (objects || []).find((obj) => obj.id === target) || null;
+    if (typeof target === 'object' && target.id) return target;
+    return null;
+  }
+
+  function randRange(min, max) { return min + Math.random() * (max - min); }
+
+  function emitAt(x, y, config = {}) {
+    const count = Math.max(1, Math.min(500, Math.floor(Number(config.count) || 24)));
+    const direction = ((Number(config.direction) || 0) * Math.PI) / 180;
+    const spread = (Math.max(0, Math.min(360, Number(config.spreadAngle) || 360)) * Math.PI) / 180;
+    const drag = clamp01(Number(config.drag) || 0.98);
+    const screen = config.worldSpace === false;
+    const colors = Array.isArray(config.colors) && config.colors.length > 0 ? config.colors : null;
+    const baseColor = config.color || '#fb923c';
+
+    // Range-capable values: use min/max if provided, else fall back to single value
+    const hasSpeedRange = Number.isFinite(config.speedMin) && Number.isFinite(config.speedMax);
+    const speedLo = hasSpeedRange ? Math.max(0, config.speedMin) : null;
+    const speedHi = hasSpeedRange ? Math.max(0, config.speedMax) : null;
+    const baseSpeed = Math.max(0, Number(config.speed) || 80);
+
+    const hasSizeRange = Number.isFinite(config.sizeMin) && Number.isFinite(config.sizeMax);
+    const sizeLo = hasSizeRange ? Math.max(1, config.sizeMin) : null;
+    const sizeHi = hasSizeRange ? Math.max(1, config.sizeMax) : null;
+    const baseSize = Math.max(1, Number(config.size) || 4);
+
+    const hasSizeEndRange = Number.isFinite(config.sizeEndMin) && Number.isFinite(config.sizeEndMax);
+    const sizeEndLo = hasSizeEndRange ? Math.max(0, config.sizeEndMin) : null;
+    const sizeEndHi = hasSizeEndRange ? Math.max(0, config.sizeEndMax) : null;
+    const baseSizeEnd = Math.max(0, Number(config.sizeEnd) || 1);
+
+    const hasLifeRange = Number.isFinite(config.lifeMin) && Number.isFinite(config.lifeMax);
+    const lifeLo = hasLifeRange ? Math.max(50, config.lifeMin) / 1000 : null;
+    const lifeHi = hasLifeRange ? Math.max(50, config.lifeMax) / 1000 : null;
+    const baseLife = Math.max(50, Number(config.life) || 500) / 1000;
+
+    const hasGravRange = Number.isFinite(config.gravityMin) && Number.isFinite(config.gravityMax);
+    const gravLo = hasGravRange ? config.gravityMin : null;
+    const gravHi = hasGravRange ? config.gravityMax : null;
+    const baseGravity = Number(config.gravity) || 0;
+
+    // Image particle support
+    const imageId = config.image || null;
+
+    // Rotation
+    const baseRotation = ((Number(config.rotation) || 0) * Math.PI) / 180;
+    const hasRotSpeedRange = Number.isFinite(config.rotationSpeedMin) && Number.isFinite(config.rotationSpeedMax);
+    const rotSpeedLo = hasRotSpeedRange ? (config.rotationSpeedMin * Math.PI) / 180 : null;
+    const rotSpeedHi = hasRotSpeedRange ? (config.rotationSpeedMax * Math.PI) / 180 : null;
+    const baseRotSpeed = ((Number(config.rotationSpeed) || 0) * Math.PI) / 180;
+
+    for (let i = 0; i < count; i += 1) {
+      const angle = spread >= Math.PI * 2
+        ? Math.random() * Math.PI * 2
+        : (direction - (spread * 0.5)) + (Math.random() * spread);
+      const speed = hasSpeedRange ? randRange(speedLo, speedHi) : baseSpeed * (0.35 + Math.random() * 0.85);
+      const life = hasLifeRange ? randRange(lifeLo, lifeHi) : baseLife;
+      particles.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life,
+        maxLife: life,
+        sizeStart: hasSizeRange ? randRange(sizeLo, sizeHi) : baseSize,
+        sizeEnd: hasSizeEndRange ? randRange(sizeEndLo, sizeEndHi) : baseSizeEnd,
+        gravity: hasGravRange ? randRange(gravLo, gravHi) : baseGravity,
+        drag,
+        color: colors ? colors[Math.floor(Math.random() * colors.length)] : baseColor,
+        screen,
+        imageId,
+        rot: baseRotation,
+        rotSpeed: hasRotSpeedRange ? randRange(rotSpeedLo, rotSpeedHi) : baseRotSpeed,
+      });
+    }
+    return count;
+  }
+
+  function emitObject(target, objects, overrides = {}) {
+    const obj = resolveObject(target, objects);
+    if (!obj) return 0;
+    const emitter = (obj.components && obj.components.ParticleEmitter) || null;
+    if (!emitter || emitter.enabled === false) return 0;
+    const width = Number.isFinite(obj.width) ? obj.width : (((obj.components || {}).Sprite || {}).width || 32);
+    const height = Number.isFinite(obj.height) ? obj.height : (((obj.components || {}).Sprite || {}).height || 32);
+    return emitAt(
+      (Number(obj.x) || 0) + (width * 0.5),
+      (Number(obj.y) || 0) + (height * 0.5),
+      { ...emitter, ...overrides },
+    );
+  }
+
+  return {
+    api: {
+      burstAt(x, y, options = {}) {
+        return emitAt(Number(x) || 0, Number(y) || 0, options);
+      },
+      emitObject(target, overrides = {}, objects = []) {
+        return emitObject(target, objects, overrides);
+      },
+      clear() {
+        particles.length = 0;
+        emitterTimers.clear();
+      },
+      getCount() {
+        return particles.length;
+      },
+    },
+    clear() {
+      particles.length = 0;
+      emitterTimers.clear();
+    },
+    update(dt, objects = []) {
+      const nextIds = new Set();
+      objects.forEach((obj) => {
+        const emitter = (obj.components && obj.components.ParticleEmitter) || null;
+        if (!emitter || emitter.enabled === false || emitter.loop !== true) return;
+        const interval = Math.max(0.1, (Math.max(100, Number(emitter.interval) || 1000)) / 1000);
+        nextIds.add(obj.id);
+        const timer = (emitterTimers.get(obj.id) ?? 0) - dt;
+        if (timer <= 0) {
+          emitObject(obj, objects);
+          emitterTimers.set(obj.id, interval);
+        } else {
+          emitterTimers.set(obj.id, timer);
+        }
+      });
+      Array.from(emitterTimers.keys()).forEach((id) => {
+        if (!nextIds.has(id)) emitterTimers.delete(id);
+      });
+      for (let i = particles.length - 1; i >= 0; i -= 1) {
+        const particle = particles[i];
+        particle.life -= dt;
+        if (particle.life <= 0) {
+          const lastIndex = particles.length - 1;
+          if (i !== lastIndex) particles[i] = particles[lastIndex];
+          particles.pop();
+          continue;
+        }
+        const dragFactor = Math.pow(particle.drag, dt * 60);
+        particle.vx *= dragFactor;
+        particle.vy *= dragFactor;
+        particle.vy += particle.gravity * dt;
+        particle.x += particle.vx * dt;
+        particle.y += particle.vy * dt;
+        if (particle.rotSpeed) particle.rot += particle.rotSpeed * dt;
+      }
+    },
+    renderWorld(ctx, offsetX = 0, offsetY = 0) {
+      particles.forEach((particle) => {
+        if (particle.screen) return;
+        const progress = 1 - (particle.life / particle.maxLife);
+        const size = particle.sizeStart + ((particle.sizeEnd - particle.sizeStart) * progress);
+        const alpha = clamp01(particle.life / particle.maxLife);
+        const px = particle.x - offsetX;
+        const py = particle.y - offsetY;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (particle.imageId) {
+          const asset = assetById.get(particle.imageId);
+          const src = asset && (asset.previewUrl || asset.url || asset.src);
+          if (src) {
+            if (!imageCacheRef.current.has(src)) {
+              const img = new Image();
+              img.src = src;
+              imageCacheRef.current.set(src, img);
+            }
+            const img = imageCacheRef.current.get(src);
+            if (img && img.complete && img.naturalWidth > 0) {
+              ctx.translate(px, py);
+              if (particle.rot) ctx.rotate(particle.rot);
+              ctx.drawImage(img, -size * 0.5, -size * 0.5, size, size);
+              ctx.restore();
+              return;
+            }
+          }
+        }
+        ctx.fillStyle = particle.color;
+        ctx.beginPath();
+        ctx.arc(px, py, Math.max(0.5, size * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    },
+    renderScreen(ctx) {
+      particles.forEach((particle) => {
+        if (!particle.screen) return;
+        const progress = 1 - (particle.life / particle.maxLife);
+        const size = particle.sizeStart + ((particle.sizeEnd - particle.sizeStart) * progress);
+        const alpha = clamp01(particle.life / particle.maxLife);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (particle.imageId) {
+          const asset = assetById.get(particle.imageId);
+          const src = asset && (asset.previewUrl || asset.url || asset.src);
+          if (src) {
+            if (!imageCacheRef.current.has(src)) {
+              const img = new Image();
+              img.src = src;
+              imageCacheRef.current.set(src, img);
+            }
+            const img = imageCacheRef.current.get(src);
+            if (img && img.complete && img.naturalWidth > 0) {
+              ctx.translate(particle.x, particle.y);
+              if (particle.rot) ctx.rotate(particle.rot);
+              ctx.drawImage(img, -size * 0.5, -size * 0.5, size, size);
+              ctx.restore();
+              return;
+            }
+          }
+        }
+        ctx.fillStyle = particle.color;
+        ctx.beginPath();
+        ctx.arc(particle.x, particle.y, Math.max(0.5, size * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    },
+  };
+}
+
 function computePositionalVolume(distance, maxDistance) {
   const dist = Math.max(0, Number(distance) || 0);
   const maxDist = Math.max(0.0001, Number(maxDistance) || 0.0001);
@@ -1642,208 +2787,10 @@ function createPlayAudioSystem({ assetById, gameObjects, onLog, getNow }) {
   };
 }
 
-function createKozUIManager({ rootRef, onLog, getContext }) {
-  const screens = new Map();
-  const layers = new Map();
-
-  function resolveNode(node) {
-    if (!node) return null;
-    if (typeof HTMLElement !== 'undefined' && node instanceof HTMLElement) return node;
-    if (node.elt && typeof HTMLElement !== 'undefined' && node.elt instanceof HTMLElement) return node.elt;
-    return null;
-  }
-
-  function getRoot() {
-    const root = rootRef && rootRef.current;
-    if (!root) return null;
-    if (!root.style.position) root.style.position = 'absolute';
-    if (!root.style.inset) root.style.inset = '0';
-    if (!root.style.pointerEvents) root.style.pointerEvents = 'none';
-    return root;
-  }
-
-  function ensureLayer(layerId, order = 0) {
-    const id = layerId || 'default';
-    if (layers.has(id)) return layers.get(id);
-    const root = getRoot();
-    if (!root) return null;
-    const layer = document.createElement('div');
-    layer.dataset.uiLayer = id;
-    layer.style.position = 'absolute';
-    layer.style.inset = '0';
-    layer.style.zIndex = String(order);
-    layer.style.pointerEvents = 'none';
-    root.appendChild(layer);
-    layers.set(id, layer);
-    return layer;
-  }
-
-  function ensureContainer(screen) {
-    if (screen.container) return screen.container;
-    const root = getRoot();
-    if (!root) return null;
-    const ctx = getContext ? getContext() : {};
-    let node = null;
-    if (screen.def && typeof screen.def.create === 'function') {
-      try {
-        node = resolveNode(screen.def.create(ctx));
-      } catch (e) {
-        onLog({ type: 'error', message: `UI create error (${screen.id}): ${e.message}`, time: new Date().toLocaleTimeString() });
-      }
-    }
-    if (!node) {
-      node = document.createElement('div');
-      node.textContent = screen.id;
-    }
-    if (!node.id) node.id = screen.id;
-    node.dataset.uiScreen = screen.id;
-    node.style.display = 'none';
-    node.style.pointerEvents = node.style.pointerEvents || 'auto';
-    if (Number.isFinite(screen.def && screen.def.zIndex)) node.style.zIndex = String(screen.def.zIndex);
-    const layer = ensureLayer((screen.def && screen.def.layer) || 'default', (screen.def && screen.def.layerOrder) || 0);
-    if (layer) layer.appendChild(node);
-    screen.container = node;
-    return node;
-  }
-
-  function isValidForScene(screen, ctx) {
-    const def = screen.def || {};
-    const validScenes = Array.isArray(def.validScenes) ? def.validScenes : null;
-    if (!validScenes || validScenes.length === 0) return true;
-    return validScenes.some((scene) => scene === ctx.sceneId || scene === ctx.sceneName);
-  }
-
-  function isValidForState(screen, ctx) {
-    const def = screen.def || {};
-    const validStates = Array.isArray(def.validStates) ? def.validStates : null;
-    if (!validStates || validStates.length === 0) return true;
-    return validStates.includes(ctx.gameState);
-  }
-
-  function shouldShow(screen, ctx) {
-    if (!isValidForScene(screen, ctx)) return false;
-    if (!isValidForState(screen, ctx)) return false;
-    const def = screen.def || {};
-    if (typeof def.isVisible === 'function') {
-      try {
-        return !!def.isVisible(ctx);
-      } catch (e) {
-        onLog({ type: 'error', message: `UI visibility error (${screen.id}): ${e.message}`, time: new Date().toLocaleTimeString() });
-        return false;
-      }
-    }
-    return true;
-  }
-
-  function showScreen(screen, ctx) {
-    const node = ensureContainer(screen);
-    if (!node) return;
-    if (screen.fadeTimer) {
-      clearTimeout(screen.fadeTimer);
-      screen.fadeTimer = null;
-    }
-    node.style.display = '';
-    if (!screen.visible && screen.def && typeof screen.def.show === 'function') {
-      try { screen.def.show.call(screen, ctx); }
-      catch (e) { onLog({ type: 'error', message: `UI show error (${screen.id}): ${e.message}`, time: new Date().toLocaleTimeString() }); }
-    }
-    screen.visible = true;
-  }
-
-  function hideScreen(screen, ctx) {
-    if (!screen.container) {
-      screen.visible = false;
-      return;
-    }
-    if (screen.visible && screen.def && typeof screen.def.hide === 'function') {
-      try { screen.def.hide.call(screen, ctx); }
-      catch (e) { onLog({ type: 'error', message: `UI hide error (${screen.id}): ${e.message}`, time: new Date().toLocaleTimeString() }); }
-    } else {
-      screen.container.style.display = 'none';
-    }
-    screen.visible = false;
-  }
-
-  const api = {
-    registerScreen(id, def = {}) {
-      if (!id) return null;
-      const existing = screens.get(id);
-      if (existing && existing.container && existing.container.parentElement) {
-        existing.container.parentElement.removeChild(existing.container);
-      }
-      if (existing && existing.fadeTimer) clearTimeout(existing.fadeTimer);
-      const screen = { id, def, container: null, visible: false, fadeTimer: null };
-      screens.set(id, screen);
-      if (def.createOnRegister !== false) ensureContainer(screen);
-      return api;
-    },
-    unregisterScreen(id) {
-      const screen = screens.get(id);
-      if (!screen) return;
-      if (screen.fadeTimer) clearTimeout(screen.fadeTimer);
-      if (screen.container && screen.container.parentElement) screen.container.parentElement.removeChild(screen.container);
-      screens.delete(id);
-    },
-    scheduleFadeHide(id, delay = 200) {
-      const screen = screens.get(id);
-      if (!screen || !screen.container) return;
-      if (screen.fadeTimer) clearTimeout(screen.fadeTimer);
-      screen.fadeTimer = setTimeout(() => {
-        if (!screen.visible && screen.container) screen.container.style.display = 'none';
-      }, Math.max(0, delay || 0));
-    },
-    updateAll(extra = {}) {
-      const ctx = { ...(getContext ? getContext() : {}), ...extra };
-      screens.forEach((screen) => {
-        const visible = shouldShow(screen, ctx);
-        if (visible) showScreen(screen, ctx);
-        else hideScreen(screen, ctx);
-        if (visible && screen.def && typeof screen.def.update === 'function') {
-          try { screen.def.update.call(screen, ctx); }
-          catch (e) { onLog({ type: 'error', message: `UI update callback error (${screen.id}): ${e.message}`, time: new Date().toLocaleTimeString() }); }
-        }
-      });
-    },
-    getScreen(id) {
-      const screen = screens.get(id);
-      return screen ? (screen.container || null) : null;
-    },
-    clear() {
-      screens.forEach((screen) => {
-        if (screen.fadeTimer) clearTimeout(screen.fadeTimer);
-        if (screen.container && screen.container.parentElement) {
-          screen.container.parentElement.removeChild(screen.container);
-        }
-      });
-      screens.clear();
-      layers.forEach((layer) => {
-        if (layer.parentElement) layer.parentElement.removeChild(layer);
-      });
-      layers.clear();
-    },
-    destroy() {
-      api.clear();
-    },
-  };
-
-  return api;
-}
-
 function resolveSceneName(projectSnapshot, sceneId) {
   const scenes = Array.isArray(projectSnapshot && projectSnapshot.scenes) ? projectSnapshot.scenes : [];
   const scene = scenes.find((entry) => entry.id === sceneId);
   return scene ? scene.name : sceneId;
-}
-
-function readGameState() {
-  if (typeof window === 'undefined') return null;
-  const gsm = window.gameStateManager;
-  if (!gsm) return null;
-  if (typeof gsm.getState === 'function') return gsm.getState();
-  if (gsm.currentState !== undefined) return gsm.currentState;
-  if (gsm.state !== undefined) return gsm.state;
-  if (gsm.current !== undefined) return gsm.current;
-  return null;
 }
 
 function resolveRuntimeScene(state) {
@@ -1865,22 +2812,6 @@ function resolveRuntimeScene(state) {
   }
   const id = sm.activeSceneId || sm.currentSceneId || fallbackId;
   return { id, name: resolveSceneName(state && state.projectSnapshot, id) };
-}
-
-function sampleTrack(track, time) {
-  const kfs = track.keyframes;
-  if (!kfs || kfs.length === 0) return 0;
-  if (kfs.length === 1) return kfs[0].value;
-  if (time <= kfs[0].time) return kfs[0].value;
-  if (time >= kfs[kfs.length - 1].time) return kfs[kfs.length - 1].value;
-  for (let i = 0; i < kfs.length - 1; i++) {
-    if (time >= kfs[i].time && time <= kfs[i + 1].time) {
-      const range = kfs[i + 1].time - kfs[i].time;
-      const t = range > 0 ? (time - kfs[i].time) / range : 0;
-      return kfs[i].value + (kfs[i + 1].value - kfs[i].value) * t;
-    }
-  }
-  return kfs[kfs.length - 1].value;
 }
 
 function resolveWorldMetrics(world, cellSize = CELL_SIZE) {
@@ -1977,10 +2908,14 @@ function resolveCellCollisions(state) {
 
 function getColliderRect(obj) {
   const collider = (obj && obj.components && obj.components.Collider) || {};
-  const w = Number.isFinite(collider.width) ? collider.width : (Number.isFinite(obj.width) ? obj.width : 0);
-  const h = Number.isFinite(collider.height) ? collider.height : (Number.isFinite(obj.height) ? obj.height : 0);
-  const ox = Number.isFinite(collider.offsetX) ? collider.offsetX : (Number.isFinite(collider.x) ? collider.x : 0);
-  const oy = Number.isFinite(collider.offsetY) ? collider.offsetY : (Number.isFinite(collider.y) ? collider.y : 0);
+  const scaleX = Number.isFinite(obj && obj.scaleX) ? obj.scaleX : 1;
+  const scaleY = Number.isFinite(obj && obj.scaleY) ? obj.scaleY : 1;
+  const absScaleX = Math.abs(scaleX || 1);
+  const absScaleY = Math.abs(scaleY || 1);
+  const w = Number.isFinite(collider.width) ? collider.width * absScaleX : (Number.isFinite(obj.width) ? obj.width : 0);
+  const h = Number.isFinite(collider.height) ? collider.height * absScaleY : (Number.isFinite(obj.height) ? obj.height : 0);
+  const ox = (Number.isFinite(collider.offsetX) ? collider.offsetX : (Number.isFinite(collider.x) ? collider.x : 0)) * scaleX;
+  const oy = (Number.isFinite(collider.offsetY) ? collider.offsetY : (Number.isFinite(collider.y) ? collider.y : 0)) * scaleY;
   return {
     x: (Number.isFinite(obj.x) ? obj.x : 0) + ox,
     y: (Number.isFinite(obj.y) ? obj.y : 0) + oy,
@@ -2016,6 +2951,13 @@ function getOverlap(a, b) {
 function resolvePlayCamera(state) {
   const fallback = state.cameraConfig || {};
   const objects = Array.isArray(state.gameObjects) ? state.gameObjects : [];
+  const metrics = resolveWorldMetrics(state.world, CELL_SIZE);
+  const fallbackOriginX = Number.isFinite(fallback.originX)
+    ? fallback.originX
+    : (metrics ? metrics.minX + (metrics.width * 0.5) : 0);
+  const fallbackOriginY = Number.isFinite(fallback.originY)
+    ? fallback.originY
+    : (metrics ? metrics.minY + (metrics.height * 0.5) : 0);
   const cameraObject = objects.find((o) => {
     const c = o && o.components && o.components.Camera;
     return c && c.enabled !== false;
@@ -2032,6 +2974,10 @@ function resolvePlayCamera(state) {
   if (!cameraObject) {
     return {
       ...fallback,
+      source: 'engine-fallback',
+      objectId: null,
+      originX: fallbackOriginX,
+      originY: fallbackOriginY,
       targetObjectId,
       offsetX: 0, offsetY: 0, followX: true, followY: true, clampToWorld: true,
     };
@@ -2040,6 +2986,8 @@ function resolvePlayCamera(state) {
   return {
     ...fallback,
     ...cameraComp,
+    source: 'object',
+    objectId: cameraObject.id,
     originX: Number.isFinite(cameraObject.x) ? cameraObject.x : 0,
     originY: Number.isFinite(cameraObject.y) ? cameraObject.y : 0,
     targetObjectId,

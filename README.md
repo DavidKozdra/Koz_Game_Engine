@@ -8,6 +8,8 @@ Made with AI but it shares my name and therefore my sins.
 
 ## Quickstart
 
+For the visual editor, see [Running Koz Engine and editing projects](editor/README.md).
+
 1. Start a local web server in this folder (e.g. `npx serve .` or use VS Code Live Server).
 2. Open `index.html` in your browser.
 3. Edit `game.js` for your game logic and `ui.js` for overlay/UI logic.

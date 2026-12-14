@@ -1,8 +1,74 @@
-function exportRuntimeMain() {
+import { compileGameScript, createAnimator, createKozUIManager, readGameState } from './runtimeShared.mjs';
+import tailwindBrowserJs from '@tailwindcss/browser?raw';
+
+function exportRuntimeMain(compileGameScript, createAnimator, createKozUIManager, readGameState) {
   var PLAY_RENDER_MODE_WEBGL_3D = 'webgl-3d';
   var CELL_SIZE = 24;
+  var PLAY_OBJECT_CULL_MARGIN = CELL_SIZE * 4;
+  var LIGHTING_MODE_PIXEL = 'pixel';
+  var LIGHTING_MODE_SOFT = 'soft';
+  var LIGHTING_COLOR_PRESET_NONE = 'none';
+  var LIGHTING_COLOR_PRESETS = new Set(['none', 'warm', 'cool', 'noir', 'neon', 'sunset', 'moonlight']);
+  var LIGHTING_COLOR_PRESET_PROFILES = {
+    warm: {
+      ambientRgb: [255, 184, 128],
+      ambientMix: 0.18,
+      fogRgb: [120, 68, 38],
+      fogMix: 0.28,
+      lightRgb: [255, 214, 156],
+      lightMix: 0.26,
+    },
+    cool: {
+      ambientRgb: [126, 168, 255],
+      ambientMix: 0.2,
+      fogRgb: [28, 64, 124],
+      fogMix: 0.3,
+      lightRgb: [188, 228, 255],
+      lightMix: 0.24,
+    },
+    noir: {
+      ambientRgb: [156, 163, 175],
+      ambientMix: 0.12,
+      fogRgb: [11, 15, 23],
+      fogMix: 0.48,
+      lightRgb: [226, 232, 240],
+      lightMix: 0.12,
+      desaturate: 0.78,
+    },
+    neon: {
+      ambientRgb: [82, 32, 118],
+      ambientMix: 0.18,
+      fogRgb: [24, 11, 44],
+      fogMix: 0.36,
+      lightRgb: [74, 255, 209],
+      lightMix: 0.34,
+    },
+    sunset: {
+      ambientRgb: [255, 145, 102],
+      ambientMix: 0.24,
+      fogRgb: [111, 39, 64],
+      fogMix: 0.28,
+      lightRgb: [255, 200, 130],
+      lightMix: 0.22,
+    },
+    moonlight: {
+      ambientRgb: [130, 158, 220],
+      ambientMix: 0.22,
+      fogRgb: [11, 28, 72],
+      fogMix: 0.38,
+      lightRgb: [198, 220, 255],
+      lightMix: 0.26,
+    },
+  };
   var DEFAULT_SCENE_LIGHTING = {
     enabled: false,
+    mode: LIGHTING_MODE_PIXEL,
+    flicker: false,
+    volumetric: false,
+    fogBoost: 0,
+    dither: false,
+    vignette: 0,
+    colorPreset: LIGHTING_COLOR_PRESET_NONE,
     ambientColor: '#0b1220',
     ambientIntensity: 0.35,
     overlayOpacity: 0.82,
@@ -27,6 +93,7 @@ function exportRuntimeMain() {
   var keys = new Set();
   var images = new Map();
   var assetById = new Map((Array.isArray(project.assets) ? project.assets : []).map(function(asset) { return [asset.id, asset]; }));
+  var prefabById = new Map((Array.isArray(project.prefabs) ? project.prefabs : []).map(function(prefab) { return [prefab.id, prefab]; }));
   var elapsed = 0;
   var activeSceneId = project.activeSceneId || (((project.scenes || [])[0] || {}).id) || 'scene_main';
   var currentScene = null;
@@ -36,10 +103,11 @@ function exportRuntimeMain() {
   var world = {};
   var gameObjects = [];
   var cameraConfig = project.camera || {};
-  var animClips = Array.isArray(project.animations) ? project.animations : [];
+  var animator = createAnimator(gameObjects, Array.isArray(project.animations) ? project.animations : []);
   var scripts = {};
   var cssScripts = {};
   var activeCssNodes = new Map();
+  var tailwindActive = false;
   var scriptInstances = [];
   var pendingSceneId = null;
   var viewX = 0;
@@ -51,15 +119,258 @@ function exportRuntimeMain() {
   var engine = null;
   var sceneManager = null;
   var lightingManager = null;
+  var storageApi = null;
+  var particleSystem = null;
+  var scriptFactoryCache = new Map();
+  var objectSpatialIndex = createObjectSpatialIndex();
+  var objectLayerOrder = buildObjectLayerOrder(project);
+  var lightingCanvas = null;
+  var lightingCtx = null;
+  var lightingPatternCanvas = null;
+  var lightingPattern = null;
 
   function clone(value) {
     return JSON.parse(JSON.stringify(value));
+  }
+
+  function chunkKey(cx, cy) {
+    return String(cx) + ',' + String(cy);
+  }
+
+  function intersectBounds(bounds, minX, minY, maxX, maxY) {
+    if (!bounds) return false;
+    return !(bounds.maxX < minX || bounds.minX > maxX || bounds.maxY < minY || bounds.minY > maxY);
+  }
+
+  function boundsEqual(a, b) {
+    if (!a || !b) return false;
+    return a.minX === b.minX && a.minY === b.minY && a.maxX === b.maxX && a.maxY === b.maxY;
+  }
+
+  function getObjectSpatialBounds(object) {
+    if (!object || typeof object !== 'object') return null;
+    var components = object.components && typeof object.components === 'object' ? object.components : {};
+    var transform = components.Transform && typeof components.Transform === 'object' ? components.Transform : {};
+    var sprite = components.Sprite && typeof components.Sprite === 'object' ? components.Sprite : {};
+    var x = Number.isFinite(object.x) ? object.x : (Number.isFinite(transform.x) ? transform.x : 0);
+    var y = Number.isFinite(object.y) ? object.y : (Number.isFinite(transform.y) ? transform.y : 0);
+    var rotation = Number.isFinite(object.rotation) ? object.rotation : (Number.isFinite(transform.rotation) ? transform.rotation : 0);
+    var scaleX = Number.isFinite(object.scaleX) ? object.scaleX : (Number.isFinite(transform.scaleX) ? transform.scaleX : 1);
+    var scaleY = Number.isFinite(object.scaleY) ? object.scaleY : (Number.isFinite(transform.scaleY) ? transform.scaleY : 1);
+    var width = Math.max(1, (Number.isFinite(sprite.width) ? sprite.width : 32) * Math.abs(scaleX || 1));
+    var height = Math.max(1, (Number.isFinite(sprite.height) ? sprite.height : 32) * Math.abs(scaleY || 1));
+    var radians = (rotation * Math.PI) / 180;
+    var cos = Math.abs(Math.cos(radians));
+    var sin = Math.abs(Math.sin(radians));
+    var halfWidth = ((width * cos) + (height * sin)) * 0.5;
+    var halfHeight = ((width * sin) + (height * cos)) * 0.5;
+    var centerX = x + (width * 0.5);
+    var centerY = y + (height * 0.5);
+    return {
+      minX: centerX - halfWidth,
+      minY: centerY - halfHeight,
+      maxX: centerX + halfWidth,
+      maxY: centerY + halfHeight,
+    };
+  }
+
+  function createObjectSpatialIndex(chunkSize) {
+    return {
+      chunkSize: Math.max(32, Number(chunkSize) || 256),
+      chunks: new Map(),
+      entries: new Map(),
+    };
+  }
+
+  function clearObjectSpatialIndex(index) {
+    if (!index) return index;
+    index.chunks.clear();
+    index.entries.clear();
+    return index;
+  }
+
+  function removeObjectSpatialIndexEntry(index, objectId) {
+    if (!index || !index.entries) return false;
+    var entry = index.entries.get(objectId);
+    var cx;
+    var cy;
+    var key;
+    var bucket;
+    if (!entry) return false;
+    for (cy = entry.minCY; cy <= entry.maxCY; cy += 1) {
+      for (cx = entry.minCX; cx <= entry.maxCX; cx += 1) {
+        key = chunkKey(cx, cy);
+        bucket = index.chunks.get(key);
+        if (!bucket) continue;
+        bucket.delete(objectId);
+        if (bucket.size === 0) index.chunks.delete(key);
+      }
+    }
+    index.entries.delete(objectId);
+    return true;
+  }
+
+  function setObjectSpatialIndexEntry(index, object, bounds) {
+    var cs = index.chunkSize || 256;
+    var minCX = Math.floor(bounds.minX / cs);
+    var minCY = Math.floor(bounds.minY / cs);
+    var maxCX = Math.floor(bounds.maxX / cs);
+    var maxCY = Math.floor(bounds.maxY / cs);
+    var cx;
+    var cy;
+    var key;
+    var bucket;
+    for (cy = minCY; cy <= maxCY; cy += 1) {
+      for (cx = minCX; cx <= maxCX; cx += 1) {
+        key = chunkKey(cx, cy);
+        bucket = index.chunks.get(key);
+        if (!bucket) {
+          bucket = new Set();
+          index.chunks.set(key, bucket);
+        }
+        bucket.add(object.id);
+      }
+    }
+    index.entries.set(object.id, {
+      object: object,
+      bounds: bounds,
+      minCX: minCX,
+      minCY: minCY,
+      maxCX: maxCX,
+      maxCY: maxCY,
+    });
+    return true;
+  }
+
+  function rebuildObjectSpatialIndex(index, objects) {
+    var next = index || createObjectSpatialIndex();
+    var i;
+    var bounds;
+    clearObjectSpatialIndex(next);
+    if (!Array.isArray(objects)) return next;
+    for (i = 0; i < objects.length; i += 1) {
+      if (!objects[i] || !objects[i].id) continue;
+      bounds = getObjectSpatialBounds(objects[i]);
+      if (!bounds) continue;
+      setObjectSpatialIndexEntry(next, objects[i], bounds);
+    }
+    return next;
+  }
+
+  function syncObjectSpatialIndex(index, objects) {
+    var next = index || createObjectSpatialIndex();
+    var seen;
+    var i;
+    var object;
+    var bounds;
+    var entry;
+    if (!Array.isArray(objects) || objects.length === 0) {
+      clearObjectSpatialIndex(next);
+      return next;
+    }
+
+    seen = new Set();
+    for (i = 0; i < objects.length; i += 1) {
+      object = objects[i];
+      if (!object || !object.id) continue;
+      seen.add(object.id);
+      bounds = getObjectSpatialBounds(object);
+      if (!bounds) {
+        removeObjectSpatialIndexEntry(next, object.id);
+        continue;
+      }
+      entry = next.entries.get(object.id);
+      if (!entry) {
+        setObjectSpatialIndexEntry(next, object, bounds);
+        continue;
+      }
+      if (entry.object !== object || !boundsEqual(entry.bounds, bounds)) {
+        removeObjectSpatialIndexEntry(next, object.id);
+        setObjectSpatialIndexEntry(next, object, bounds);
+        continue;
+      }
+      entry.object = object;
+    }
+
+    Array.from(next.entries.keys()).forEach(function(objectId) {
+      if (!seen.has(objectId)) removeObjectSpatialIndexEntry(next, objectId);
+    });
+    return next;
+  }
+
+  function queryObjectSpatialIndex(index, minX, minY, maxX, maxY) {
+    if (!index || !index.chunks || index.chunks.size === 0) return [];
+    var cs = index.chunkSize || 256;
+    var minCX = Math.floor(minX / cs);
+    var minCY = Math.floor(minY / cs);
+    var maxCX = Math.floor(maxX / cs);
+    var maxCY = Math.floor(maxY / cs);
+    var seen = new Set();
+    var out = [];
+    var cy;
+    var cx;
+    var bucket;
+    var entry;
+    minX = Number(minX) || 0;
+    minY = Number(minY) || 0;
+    maxX = Number(maxX) || 0;
+    maxY = Number(maxY) || 0;
+
+    for (cy = minCY; cy <= maxCY; cy += 1) {
+      for (cx = minCX; cx <= maxCX; cx += 1) {
+        bucket = index.chunks.get(chunkKey(cx, cy));
+        if (!bucket || bucket.size === 0) continue;
+        bucket.forEach(function(objectId) {
+          if (seen.has(objectId)) return;
+          seen.add(objectId);
+          entry = index.entries.get(objectId);
+          if (!entry || !intersectBounds(entry.bounds, minX, minY, maxX, maxY)) return;
+          out.push(entry.object);
+        });
+      }
+    }
+    return out;
+  }
+
+  function buildObjectLayerOrder(projectLike) {
+    var order = new Map();
+    ((((projectLike && projectLike.layers) || {}).objects) || [])
+      .filter(function(layer) { return layer && layer.visible !== false; })
+      .sort(function(a, b) { return (a.order || 0) - (b.order || 0); })
+      .forEach(function(layer, index) {
+        if (layer && layer.id) order.set(layer.id, Number.isFinite(layer.order) ? layer.order : index);
+      });
+    return order;
+  }
+
+  function compileScriptFactory(script) {
+    if (!script || !script.id) return null;
+    var source = String(script.source || '');
+    var language = script.language || 'javascript';
+    var cached = scriptFactoryCache.get(script.id);
+    var factory;
+    if (cached && cached.source === source && cached.language === language) return cached.factory;
+    factory = compileGameScript(source);
+    scriptFactoryCache.set(script.id, { source: source, language: language, factory: factory });
+    return factory;
   }
 
   function clampLighting01(value) {
     var n = Number(value);
     if (!Number.isFinite(n)) return 0;
     return Math.max(0, Math.min(1, n));
+  }
+
+  function normalizeLightingMode(value, fallback) {
+    var mode = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (mode === LIGHTING_MODE_SOFT) return LIGHTING_MODE_SOFT;
+    if (mode === LIGHTING_MODE_PIXEL || mode === 'crisp' || mode === 'hard') return LIGHTING_MODE_PIXEL;
+    return fallback || LIGHTING_MODE_PIXEL;
+  }
+
+  function normalizeLightingColorPreset(value, fallback) {
+    var preset = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return LIGHTING_COLOR_PRESETS.has(preset) ? preset : (fallback || LIGHTING_COLOR_PRESET_NONE);
   }
 
   function normalizeRenderMode(value, fallback) {
@@ -102,6 +413,13 @@ function exportRuntimeMain() {
     var source = lighting && typeof lighting === 'object' ? lighting : {};
     return {
       enabled: source.enabled === true,
+      mode: normalizeLightingMode(source.mode, DEFAULT_SCENE_LIGHTING.mode),
+      flicker: source.flicker === true,
+      volumetric: source.volumetric === true,
+      fogBoost: clampLighting01(source.fogBoost == null ? DEFAULT_SCENE_LIGHTING.fogBoost : source.fogBoost),
+      dither: source.dither === true,
+      vignette: clampLighting01(source.vignette == null ? DEFAULT_SCENE_LIGHTING.vignette : source.vignette),
+      colorPreset: normalizeLightingColorPreset(source.colorPreset, DEFAULT_SCENE_LIGHTING.colorPreset),
       ambientColor: typeof source.ambientColor === 'string' && source.ambientColor ? source.ambientColor : DEFAULT_SCENE_LIGHTING.ambientColor,
       ambientIntensity: clampLighting01(source.ambientIntensity == null ? DEFAULT_SCENE_LIGHTING.ambientIntensity : source.ambientIntensity),
       overlayOpacity: clampLighting01(source.overlayOpacity == null ? DEFAULT_SCENE_LIGHTING.overlayOpacity : source.overlayOpacity),
@@ -124,6 +442,51 @@ function exportRuntimeMain() {
     };
   }
 
+  function getRenderView() {
+    return {
+      x: Math.round(Number.isFinite(viewX) ? viewX : 0),
+      y: Math.round(Number.isFinite(viewY) ? viewY : 0),
+    };
+  }
+
+  function ensureLightingSurface(width, height) {
+    if (typeof document === 'undefined') return null;
+    if (!lightingCanvas) {
+      lightingCanvas = document.createElement('canvas');
+      lightingCtx = null;
+    }
+    if (lightingCanvas.width !== width) lightingCanvas.width = width;
+    if (lightingCanvas.height !== height) lightingCanvas.height = height;
+    if (!lightingCtx) lightingCtx = lightingCanvas.getContext('2d');
+    if (!lightingCtx) return null;
+    lightingCtx.imageSmoothingEnabled = false;
+    return { canvas: lightingCanvas, ctx: lightingCtx };
+  }
+
+  function ensureLightingPattern(overlayCtx) {
+    if (!overlayCtx || typeof document === 'undefined') return null;
+    if (!lightingPatternCanvas) {
+      lightingPatternCanvas = document.createElement('canvas');
+      lightingPatternCanvas.width = 4;
+      lightingPatternCanvas.height = 4;
+      var patternCtx = lightingPatternCanvas.getContext('2d');
+      if (!patternCtx) return null;
+      patternCtx.clearRect(0, 0, 4, 4);
+      patternCtx.fillStyle = 'rgba(255, 255, 255, 1)';
+      patternCtx.fillRect(0, 0, 1, 1);
+      patternCtx.fillRect(2, 0, 1, 1);
+      patternCtx.fillRect(1, 1, 1, 1);
+      patternCtx.fillRect(3, 1, 1, 1);
+      patternCtx.fillRect(0, 2, 1, 1);
+      patternCtx.fillRect(2, 2, 1, 1);
+      patternCtx.fillRect(1, 3, 1, 1);
+      patternCtx.fillRect(3, 3, 1, 1);
+      lightingPattern = null;
+    }
+    if (!lightingPattern) lightingPattern = overlayCtx.createPattern(lightingPatternCanvas, 'repeat');
+    return lightingPattern;
+  }
+
   function getLightingManagerObject() {
     return (Array.isArray(gameObjects) ? gameObjects : []).find(function(obj) {
       return obj && obj.components && obj.components.LightingManager;
@@ -135,7 +498,7 @@ function exportRuntimeMain() {
     if (managerObject && managerObject.components && managerObject.components.LightingManager) {
       return normalizeSceneLighting(managerObject.components.LightingManager);
     }
-    return normalizeSceneLighting(sceneLike && sceneLike.lighting);
+    return normalizeSceneLighting(null);
   }
 
   function resolveCellType(cell) {
@@ -176,9 +539,75 @@ function exportRuntimeMain() {
     return !!(type && type.collision);
   }
 
+  function normalizeLookupValue(value) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  function findObjectByName(value) {
+    var lookup = normalizeLookupValue(value);
+    if (!lookup) return null;
+    var lower = lookup.toLowerCase();
+    var list = Array.isArray(gameObjects) ? gameObjects : [];
+    var caseInsensitiveMatch = null;
+    for (var i = 0; i < list.length; i += 1) {
+      var obj = list[i];
+      if (!obj) continue;
+      var fields = [obj.name, obj.prefabName];
+      for (var j = 0; j < fields.length; j += 1) {
+        var field = fields[j];
+        if (typeof field !== 'string' || !field) continue;
+        if (field === lookup) return obj;
+        if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+      }
+    }
+    return caseInsensitiveMatch;
+  }
+
+  function findObjectById(value) {
+    var lookup = normalizeLookupValue(value);
+    if (!lookup) return null;
+    var lower = lookup.toLowerCase();
+    var list = Array.isArray(gameObjects) ? gameObjects : [];
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].id === lookup) return list[i];
+    }
+    var caseInsensitiveMatch = null;
+    for (var j = 0; j < list.length; j += 1) {
+      var obj = list[j];
+      if (!obj) continue;
+      var fields = [obj.sourceObjectId, obj.prefabId];
+      for (var k = 0; k < fields.length; k += 1) {
+        var field = fields[k];
+        if (typeof field !== 'string' || !field) continue;
+        if (field === lookup) return obj;
+        if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+      }
+      if (!caseInsensitiveMatch && typeof obj.id === 'string' && obj.id.toLowerCase() === lower) {
+        caseInsensitiveMatch = obj;
+      }
+    }
+    return caseInsensitiveMatch;
+  }
+
+  function findObjectsByType(type) {
+    var lookup = normalizeLookupValue(type);
+    if (!lookup) return [];
+    var lower = lookup.toLowerCase();
+    return (Array.isArray(gameObjects) ? gameObjects : []).filter(function(obj) {
+      return obj && typeof obj.type === 'string' && (obj.type === lookup || obj.type.toLowerCase() === lower);
+    });
+  }
+
+  function findObject(value) {
+    var lookup = normalizeLookupValue(value);
+    if (!lookup) return null;
+    return findObjectByName(lookup) || findObjectById(lookup) || findObjectsByType(lookup)[0] || null;
+  }
+
   function buildRuntimeObject(obj) {
     var t = (obj.components && obj.components.Transform) || {};
     var s = (obj.components && obj.components.Sprite) || {};
+    var prefab = obj && obj.prefabId ? prefabById.get(obj.prefabId) : null;
     var x = Number.isFinite(t.x) ? t.x : (Number.isFinite(obj.x) ? obj.x : 0);
     var y = Number.isFinite(t.y) ? t.y : (Number.isFinite(obj.y) ? obj.y : 0);
     var scaleX = Number.isFinite(t.scaleX) ? t.scaleX : 1;
@@ -188,24 +617,17 @@ function exportRuntimeMain() {
     return Object.assign({}, obj, {
       x: x,
       y: y,
+      prefabId: obj.prefabId || null,
+      prefabName: prefab && prefab.name ? prefab.name : null,
+      sourceObjectId: prefab && prefab.sourceObjectId ? prefab.sourceObjectId : null,
       rotation: Number.isFinite(t.rotation) ? t.rotation : 0,
       scaleX: scaleX,
       scaleY: scaleY,
       width: width * scaleX,
       height: height * scaleY,
       color: s.color || '#4ade80',
-      components: obj.components || {},
+      components: clone(obj.components || {}),
     });
-  }
-
-  function readGameState() {
-    var gsm = window.gameStateManager;
-    if (!gsm) return null;
-    if (typeof gsm.getState === 'function') return gsm.getState();
-    if (gsm.currentState !== undefined) return gsm.currentState;
-    if (gsm.state !== undefined) return gsm.state;
-    if (gsm.current !== undefined) return gsm.current;
-    return null;
   }
 
   function clearActiveCss() {
@@ -220,7 +642,7 @@ function exportRuntimeMain() {
     var target = document.head || document.documentElement || document.body;
     if (!target) return;
     var styleNode = document.createElement('style');
-    styleNode.type = 'text/css';
+    if (tailwindActive) styleNode.setAttribute('type', 'text/tailwindcss');
     styleNode.setAttribute('data-koz-script-id', script.id);
     styleNode.textContent = String(script.source || '');
     target.appendChild(styleNode);
@@ -229,10 +651,14 @@ function exportRuntimeMain() {
 
   function getColliderRect(obj) {
     var collider = (obj && obj.components && obj.components.Collider) || {};
-    var width = Number.isFinite(collider.width) ? collider.width : (Number.isFinite(obj.width) ? obj.width : 0);
-    var height = Number.isFinite(collider.height) ? collider.height : (Number.isFinite(obj.height) ? obj.height : 0);
-    var offsetX = Number.isFinite(collider.offsetX) ? collider.offsetX : (Number.isFinite(collider.x) ? collider.x : 0);
-    var offsetY = Number.isFinite(collider.offsetY) ? collider.offsetY : (Number.isFinite(collider.y) ? collider.y : 0);
+    var scaleX = Number.isFinite(obj && obj.scaleX) ? obj.scaleX : 1;
+    var scaleY = Number.isFinite(obj && obj.scaleY) ? obj.scaleY : 1;
+    var absScaleX = Math.abs(scaleX || 1);
+    var absScaleY = Math.abs(scaleY || 1);
+    var width = Number.isFinite(collider.width) ? collider.width * absScaleX : (Number.isFinite(obj.width) ? obj.width : 0);
+    var height = Number.isFinite(collider.height) ? collider.height * absScaleY : (Number.isFinite(obj.height) ? obj.height : 0);
+    var offsetX = (Number.isFinite(collider.offsetX) ? collider.offsetX : (Number.isFinite(collider.x) ? collider.x : 0)) * scaleX;
+    var offsetY = (Number.isFinite(collider.offsetY) ? collider.offsetY : (Number.isFinite(collider.y) ? collider.y : 0)) * scaleY;
     return {
       x: (Number.isFinite(obj.x) ? obj.x : 0) + offsetX,
       y: (Number.isFinite(obj.y) ? obj.y : 0) + offsetY,
@@ -269,22 +695,6 @@ function exportRuntimeMain() {
       images.set(src, img);
     }
     return images.get(src);
-  }
-
-  function sampleTrack(track, time) {
-    var keyframes = track && track.keyframes;
-    if (!keyframes || keyframes.length === 0) return 0;
-    if (keyframes.length === 1) return keyframes[0].value;
-    if (time <= keyframes[0].time) return keyframes[0].value;
-    if (time >= keyframes[keyframes.length - 1].time) return keyframes[keyframes.length - 1].value;
-    for (var i = 0; i < keyframes.length - 1; i += 1) {
-      if (time >= keyframes[i].time && time <= keyframes[i + 1].time) {
-        var range = keyframes[i + 1].time - keyframes[i].time;
-        var t = range > 0 ? (time - keyframes[i].time) / range : 0;
-        return keyframes[i].value + (keyframes[i + 1].value - keyframes[i].value) * t;
-      }
-    }
-    return keyframes[keyframes.length - 1].value;
   }
 
   function resolveWorldMetrics(sourceWorld, cellSize) {
@@ -354,8 +764,19 @@ function exportRuntimeMain() {
     };
   }
 
+  function getWorldElements() {
+    return Array.isArray(world && world.elements) ? world.elements.filter(Boolean) : [];
+  }
+
   function resolvePlayCamera(config, objects) {
     var fallback = config || {};
+    var metrics = resolveWorldMetrics(world, CELL_SIZE);
+    var fallbackOriginX = Number.isFinite(fallback.originX)
+      ? fallback.originX
+      : (metrics ? metrics.minX + (metrics.width * 0.5) : 0);
+    var fallbackOriginY = Number.isFinite(fallback.originY)
+      ? fallback.originY
+      : (metrics ? metrics.minY + (metrics.height * 0.5) : 0);
     var cameraObject = objects.find(function(obj) {
       return obj && obj.components && obj.components.Camera && obj.components.Camera.enabled !== false;
     });
@@ -367,6 +788,10 @@ function exportRuntimeMain() {
     }
     if (!cameraObject) {
       return Object.assign({}, fallback, {
+        source: 'engine-fallback',
+        objectId: null,
+        originX: fallbackOriginX,
+        originY: fallbackOriginY,
         targetObjectId: targetObjectId,
         offsetX: 0,
         offsetY: 0,
@@ -376,6 +801,8 @@ function exportRuntimeMain() {
       });
     }
     return Object.assign({}, fallback, cameraComp, {
+      source: 'object',
+      objectId: cameraObject.id,
       originX: Number.isFinite(cameraObject.x) ? cameraObject.x : 0,
       originY: Number.isFinite(cameraObject.y) ? cameraObject.y : 0,
       targetObjectId: targetObjectId,
@@ -474,118 +901,300 @@ function exportRuntimeMain() {
     return { x: desiredX, y: desiredY };
   }
 
-  function createUiManager(root) {
-    var screens = new Map();
-    var layers = new Map();
-
-    function ensureLayer(id, order) {
-      var key = id || 'default';
-      if (layers.has(key)) return layers.get(key);
-      var layer = document.createElement('div');
-      layer.style.position = 'absolute';
-      layer.style.inset = '0';
-      layer.style.zIndex = String(Number.isFinite(order) ? order : 0);
-      layer.style.pointerEvents = 'none';
-      root.appendChild(layer);
-      layers.set(key, layer);
-      return layer;
-    }
-
-    function toNode(node) {
-      return node && node.elt ? node.elt : node;
-    }
-
-    function shouldShow(def, context) {
-      if (Array.isArray(def.validScenes) && def.validScenes.length) {
-        var okScene = def.validScenes.some(function(sceneName) {
-          return sceneName === context.sceneId || sceneName === context.sceneName;
-        });
-        if (!okScene) return false;
-      }
-      if (Array.isArray(def.validStates) && def.validStates.length) {
-        if (def.validStates.indexOf(context.gameState) === -1) return false;
-      }
-      if (typeof def.isVisible === 'function') {
-        try { return !!def.isVisible(context); } catch (_err) { return false; }
-      }
-      return true;
-    }
-
-    var api = {
-      registerScreen: function(id, def) {
-        if (!id) return api;
-        var old = screens.get(id);
-        if (old && old.container && old.container.parentElement) old.container.parentElement.removeChild(old.container);
-        screens.set(id, { id: id, def: def || {}, container: null, visible: false, hideTimer: null });
-        return api;
-      },
-      scheduleFadeHide: function(id, delay) {
-        var rec = screens.get(id);
-        if (!rec || !rec.container) return;
-        if (rec.hideTimer) clearTimeout(rec.hideTimer);
-        rec.hideTimer = setTimeout(function() {
-          if (!rec.visible && rec.container) rec.container.style.display = 'none';
-        }, Math.max(0, delay || 0));
-      },
-      updateAll: function(context) {
-        screens.forEach(function(rec) {
-          var def = rec.def || {};
-          if (!rec.container && typeof def.create === 'function') {
-            try {
-              var node = toNode(def.create(context));
-              if (!node) node = document.createElement('div');
-              if (!node.id) node.id = rec.id;
-              node.style.display = 'none';
-              node.style.pointerEvents = node.style.pointerEvents || 'auto';
-              ensureLayer(def.layer || 'default', def.layerOrder || 0).appendChild(node);
-              rec.container = node;
-            } catch (_err) {}
-          }
-          var visible = shouldShow(def, context);
-          if (visible) {
-            if (rec.container) rec.container.style.display = '';
-            if (!rec.visible && typeof def.show === 'function') {
-              try { def.show.call(rec, context); } catch (_err2) {}
-            }
-            rec.visible = true;
-            if (typeof def.update === 'function') {
-              try { def.update.call(rec, context); } catch (_err3) {}
-            }
-          } else {
-            if (rec.visible && typeof def.hide === 'function') {
-              try { def.hide.call(rec, context); } catch (_err4) {}
-            } else if (rec.container) {
-              rec.container.style.display = 'none';
-            }
-            rec.visible = false;
-          }
-        });
-      },
-      clear: function() {
-        screens.forEach(function(screen) {
-          if (screen.hideTimer) clearTimeout(screen.hideTimer);
-          if (screen.container && screen.container.parentElement) {
-            screen.container.parentElement.removeChild(screen.container);
-          }
-        });
-        screens.clear();
-        layers.forEach(function(layer) {
-          if (layer.parentElement) layer.parentElement.removeChild(layer);
-        });
-        layers.clear();
-      },
-      destroy: function() {
-        api.clear();
-      },
-    };
-
-    return api;
-  }
-
   function clamp01(value) {
     var n = Number(value);
     if (!Number.isFinite(n)) return 1;
     return Math.max(0, Math.min(1, n));
+  }
+
+  function slugifyStorageKey(value) {
+    return String(value || 'koz-project')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'koz-project';
+  }
+
+  function createStorageApi(projectSnapshot) {
+    var prefix = 'koz:' + slugifyStorageKey(projectSnapshot && projectSnapshot.meta && projectSnapshot.meta.name) + ':';
+    var storage = typeof localStorage !== 'undefined' ? localStorage : null;
+
+    function key(name) {
+      return prefix + String(name || 'save_slot');
+    }
+
+    return {
+      prefix: prefix,
+      key: key,
+      has: function(name) {
+        if (!storage) return false;
+        try {
+          return storage.getItem(key(name)) !== null;
+        } catch (_err) {
+          return false;
+        }
+      },
+      read: function(name) {
+        if (!storage) return null;
+        try {
+          return storage.getItem(key(name));
+        } catch (_err) {
+          return null;
+        }
+      },
+      write: function(name, value) {
+        if (!storage) return null;
+        try {
+          var nextValue = String(value == null ? '' : value);
+          storage.setItem(key(name), nextValue);
+          return nextValue;
+        } catch (_err) {
+          return null;
+        }
+      },
+      remove: function(name) {
+        if (!storage) return false;
+        try {
+          storage.removeItem(key(name));
+          return true;
+        } catch (_err) {
+          return false;
+        }
+      },
+      load: function(name) {
+        var raw = this.read(name);
+        if (!raw) return null;
+        try {
+          return JSON.parse(raw);
+        } catch (_err) {
+          return null;
+        }
+      },
+      save: function(payload, name) {
+        this.write(name, JSON.stringify(payload));
+        return payload;
+      },
+      clear: function(name) {
+        return this.remove(name);
+      },
+    };
+  }
+
+  function createParticleSystem() {
+    var particles = [];
+    var emitterTimers = new Map();
+
+    function randRange(min, max) { return min + Math.random() * (max - min); }
+
+    function resolveObject(target, objects) {
+      if (!target) return null;
+      if (typeof target === 'string') return (objects || []).find(function(obj) { return obj.id === target; }) || null;
+      if (typeof target === 'object' && target.id) return target;
+      return null;
+    }
+
+    function emitAt(x, y, config) {
+      config = config || {};
+      var count = Math.max(1, Math.min(500, Math.floor(Number(config.count) || 24)));
+      var direction = ((Number(config.direction) || 0) * Math.PI) / 180;
+      var spread = (Math.max(0, Math.min(360, Number(config.spreadAngle) || 360)) * Math.PI) / 180;
+      var drag = clamp01(Number(config.drag) || 0.98);
+      var screen = config.worldSpace === false;
+      var colors = Array.isArray(config.colors) && config.colors.length > 0 ? config.colors : null;
+      var baseColor = config.color || '#fb923c';
+
+      var hasSpeedRange = Number.isFinite(config.speedMin) && Number.isFinite(config.speedMax);
+      var speedLo = hasSpeedRange ? Math.max(0, config.speedMin) : 0;
+      var speedHi = hasSpeedRange ? Math.max(0, config.speedMax) : 0;
+      var baseSpeed = Math.max(0, Number(config.speed) || 80);
+
+      var hasSizeRange = Number.isFinite(config.sizeMin) && Number.isFinite(config.sizeMax);
+      var sizeLo = hasSizeRange ? Math.max(1, config.sizeMin) : 0;
+      var sizeHi = hasSizeRange ? Math.max(1, config.sizeMax) : 0;
+      var baseSize = Math.max(1, Number(config.size) || 4);
+
+      var hasSizeEndRange = Number.isFinite(config.sizeEndMin) && Number.isFinite(config.sizeEndMax);
+      var sizeEndLo = hasSizeEndRange ? Math.max(0, config.sizeEndMin) : 0;
+      var sizeEndHi = hasSizeEndRange ? Math.max(0, config.sizeEndMax) : 0;
+      var baseSizeEnd = Math.max(0, Number(config.sizeEnd) || 1);
+
+      var hasLifeRange = Number.isFinite(config.lifeMin) && Number.isFinite(config.lifeMax);
+      var lifeLo = hasLifeRange ? Math.max(50, config.lifeMin) / 1000 : 0;
+      var lifeHi = hasLifeRange ? Math.max(50, config.lifeMax) / 1000 : 0;
+      var baseLife = Math.max(50, Number(config.life) || 500) / 1000;
+
+      var hasGravRange = Number.isFinite(config.gravityMin) && Number.isFinite(config.gravityMax);
+      var gravLo = hasGravRange ? config.gravityMin : 0;
+      var gravHi = hasGravRange ? config.gravityMax : 0;
+      var baseGravity = Number(config.gravity) || 0;
+
+      var imageId = config.image || null;
+
+      var baseRotation = ((Number(config.rotation) || 0) * Math.PI) / 180;
+      var hasRotSpeedRange = Number.isFinite(config.rotationSpeedMin) && Number.isFinite(config.rotationSpeedMax);
+      var rotSpeedLo = hasRotSpeedRange ? (config.rotationSpeedMin * Math.PI) / 180 : 0;
+      var rotSpeedHi = hasRotSpeedRange ? (config.rotationSpeedMax * Math.PI) / 180 : 0;
+      var baseRotSpeed = ((Number(config.rotationSpeed) || 0) * Math.PI) / 180;
+
+      var i;
+      for (i = 0; i < count; i += 1) {
+        var angle = spread >= Math.PI * 2
+          ? Math.random() * Math.PI * 2
+          : (direction - (spread * 0.5)) + (Math.random() * spread);
+        var speed = hasSpeedRange ? randRange(speedLo, speedHi) : baseSpeed * (0.35 + Math.random() * 0.85);
+        var life = hasLifeRange ? randRange(lifeLo, lifeHi) : baseLife;
+        particles.push({
+          x: x,
+          y: y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: life,
+          maxLife: life,
+          sizeStart: hasSizeRange ? randRange(sizeLo, sizeHi) : baseSize,
+          sizeEnd: hasSizeEndRange ? randRange(sizeEndLo, sizeEndHi) : baseSizeEnd,
+          gravity: hasGravRange ? randRange(gravLo, gravHi) : baseGravity,
+          drag: drag,
+          color: colors ? colors[Math.floor(Math.random() * colors.length)] : baseColor,
+          screen: screen,
+          imageId: imageId,
+          rot: baseRotation,
+          rotSpeed: hasRotSpeedRange ? randRange(rotSpeedLo, rotSpeedHi) : baseRotSpeed,
+        });
+      }
+      return count;
+    }
+
+    function emitObject(target, objects, overrides) {
+      var obj = resolveObject(target, objects);
+      var emitter;
+      var width;
+      var height;
+      if (!obj) return 0;
+      emitter = (obj.components && obj.components.ParticleEmitter) || null;
+      if (!emitter || emitter.enabled === false) return 0;
+      width = Number.isFinite(obj.width) ? obj.width : ((((obj.components || {}).Sprite || {}).width) || 32);
+      height = Number.isFinite(obj.height) ? obj.height : ((((obj.components || {}).Sprite || {}).height) || 32);
+      return emitAt(
+        (Number(obj.x) || 0) + (width * 0.5),
+        (Number(obj.y) || 0) + (height * 0.5),
+        Object.assign({}, emitter, overrides || {})
+      );
+    }
+
+    return {
+      api: {
+        burstAt: function(x, y, options) {
+          return emitAt(Number(x) || 0, Number(y) || 0, options || {});
+        },
+        emitObject: function(target, overrides, objects) {
+          return emitObject(target, objects || [], overrides || {});
+        },
+        clear: function() {
+          particles.length = 0;
+          emitterTimers.clear();
+        },
+        getCount: function() {
+          return particles.length;
+        },
+      },
+      clear: function() {
+        particles.length = 0;
+        emitterTimers.clear();
+      },
+      update: function(dt, objects) {
+        var nextIds = new Set();
+        var i;
+        (objects || []).forEach(function(obj) {
+          var emitter = (obj.components && obj.components.ParticleEmitter) || null;
+          var interval;
+          var timer;
+          if (!emitter || emitter.enabled === false || emitter.loop !== true) return;
+          interval = Math.max(0.1, (Math.max(100, Number(emitter.interval) || 1000)) / 1000);
+          nextIds.add(obj.id);
+          timer = (emitterTimers.has(obj.id) ? emitterTimers.get(obj.id) : 0) - dt;
+          if (timer <= 0) {
+            emitObject(obj, objects || [], {});
+            emitterTimers.set(obj.id, interval);
+          } else {
+            emitterTimers.set(obj.id, timer);
+          }
+        });
+        Array.from(emitterTimers.keys()).forEach(function(id) {
+          if (!nextIds.has(id)) emitterTimers.delete(id);
+        });
+        for (i = particles.length - 1; i >= 0; i -= 1) {
+          var particle = particles[i];
+          var dragFactor;
+          var lastIndex;
+          particle.life -= dt;
+          if (particle.life <= 0) {
+            lastIndex = particles.length - 1;
+            if (i !== lastIndex) particles[i] = particles[lastIndex];
+            particles.pop();
+            continue;
+          }
+          dragFactor = Math.pow(particle.drag, dt * 60);
+          particle.vx *= dragFactor;
+          particle.vy *= dragFactor;
+          particle.vy += particle.gravity * dt;
+          particle.x += particle.vx * dt;
+          particle.y += particle.vy * dt;
+          if (particle.rotSpeed) particle.rot += particle.rotSpeed * dt;
+        }
+      },
+      renderWorld: function(ctx, offsetX, offsetY) {
+        particles.forEach(function(particle) {
+          if (particle.screen) return;
+          var progress = 1 - (particle.life / particle.maxLife);
+          var size = particle.sizeStart + ((particle.sizeEnd - particle.sizeStart) * progress);
+          var alpha = clamp01(particle.life / particle.maxLife);
+          var px = particle.x - (offsetX || 0);
+          var py = particle.y - (offsetY || 0);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          if (particle.imageId) {
+            var img = imageForAssetId(particle.imageId);
+            if (img && img.complete && img.naturalWidth > 0) {
+              ctx.translate(px, py);
+              if (particle.rot) ctx.rotate(particle.rot);
+              ctx.drawImage(img, -size * 0.5, -size * 0.5, size, size);
+              ctx.restore();
+              return;
+            }
+          }
+          ctx.fillStyle = particle.color;
+          ctx.beginPath();
+          ctx.arc(px, py, Math.max(0.5, size * 0.5), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+      },
+      renderScreen: function(ctx) {
+        particles.forEach(function(particle) {
+          if (!particle.screen) return;
+          var progress = 1 - (particle.life / particle.maxLife);
+          var size = particle.sizeStart + ((particle.sizeEnd - particle.sizeStart) * progress);
+          var alpha = clamp01(particle.life / particle.maxLife);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          if (particle.imageId) {
+            var img = imageForAssetId(particle.imageId);
+            if (img && img.complete && img.naturalWidth > 0) {
+              ctx.translate(particle.x, particle.y);
+              if (particle.rot) ctx.rotate(particle.rot);
+              ctx.drawImage(img, -size * 0.5, -size * 0.5, size, size);
+              ctx.restore();
+              return;
+            }
+          }
+          ctx.fillStyle = particle.color;
+          ctx.beginPath();
+          ctx.arc(particle.x, particle.y, Math.max(0.5, size * 0.5), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+      },
+    };
   }
 
   function computePositionalVolume(distance, maxDistance) {
@@ -762,6 +1371,9 @@ function exportRuntimeMain() {
       canvas3d.dataset.kozPlayActive = use3d ? 'true' : 'false';
     }
     activeCanvas = use3d ? (canvas3d || canvas2d) : (canvas2d || canvas3d);
+    if (activeCanvas && typeof activeCanvas.setAttribute === 'function') {
+      activeCanvas.setAttribute('tabindex', '0');
+    }
     if (engine && engine.viewport && activeCanvas) {
       engine.viewport.width = activeCanvas.width || 960;
       engine.viewport.height = activeCanvas.height || 540;
@@ -816,8 +1428,88 @@ function exportRuntimeMain() {
     });
   }
 
+  function mixRgb(from, to, amount) {
+    var t = clamp01(amount);
+    return [
+      Math.round(from[0] + ((to[0] - from[0]) * t)),
+      Math.round(from[1] + ((to[1] - from[1]) * t)),
+      Math.round(from[2] + ((to[2] - from[2]) * t)),
+    ];
+  }
+
+  function desaturateRgb(rgb, amount) {
+    var gray = Math.round((rgb[0] * 0.299) + (rgb[1] * 0.587) + (rgb[2] * 0.114));
+    return mixRgb(rgb, [gray, gray, gray], amount);
+  }
+
   function rgbaString(rgb, alpha) {
     return 'rgba(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ', ' + clamp01(alpha) + ')';
+  }
+
+  function hashLightingKey(value) {
+    var text = String(value || '');
+    var hash = 0;
+    var index;
+    for (index = 0; index < text.length; index += 1) {
+      hash = ((hash * 31) + text.charCodeAt(index)) >>> 0;
+    }
+    return hash;
+  }
+
+  function getLightingPresetProfile(preset) {
+    return LIGHTING_COLOR_PRESET_PROFILES[normalizeLightingColorPreset(preset)] || null;
+  }
+
+  function tintLightingRgb(rgb, targetRgb, mix, desaturateAmount) {
+    var next = Array.isArray(targetRgb) ? mixRgb(rgb, targetRgb, mix) : rgb.slice();
+    if (desaturateAmount > 0) next = desaturateRgb(next, desaturateAmount);
+    return next;
+  }
+
+  function resolveLightingPalette(lighting) {
+    var normalized = normalizeSceneLighting(lighting);
+    var preset = getLightingPresetProfile(normalized.colorPreset);
+    var desaturateAmount = preset ? clamp01(preset.desaturate || 0) : 0;
+    var ambientRgb = parseHexColor(normalized.ambientColor, [11, 18, 32]);
+    var fogRgb = parseHexColor(normalized.fogColor, [7, 17, 29]);
+    return {
+      ambientRgb: preset ? tintLightingRgb(ambientRgb, preset.ambientRgb, preset.ambientMix, desaturateAmount) : ambientRgb,
+      fogRgb: preset ? tintLightingRgb(fogRgb, preset.fogRgb, preset.fogMix, desaturateAmount) : fogRgb,
+      preset: preset,
+      desaturateAmount: desaturateAmount,
+    };
+  }
+
+  function resolveLightRenderRgb(lightRgb, lightingPalette) {
+    if (!lightingPalette || !lightingPalette.preset) return lightRgb.slice();
+    return tintLightingRgb(
+      lightRgb,
+      lightingPalette.preset.lightRgb,
+      lightingPalette.preset.lightMix,
+      lightingPalette.desaturateAmount
+    );
+  }
+
+  function resolveLightFlicker(light, lighting, elapsedSeconds) {
+    if (!lighting || !lighting.flicker) {
+      return {
+        intensity: light.intensity,
+        radius: light.radius,
+        worldY: light.worldY,
+      };
+    }
+    var seed = (hashLightingKey(light.id) % 1024) / 1024;
+    var t = Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0;
+    var waveA = Math.sin((t * 11.5) + (seed * Math.PI * 2));
+    var waveB = Math.sin((t * 23.75) + (seed * 17.37));
+    var pulse = (waveA * 0.58) + (waveB * 0.42);
+    var intensityScale = 0.9 + (pulse * 0.11);
+    var radiusScale = 0.94 + (pulse * 0.08);
+    return {
+      intensity: clamp01(light.intensity * intensityScale),
+      radius: Math.max(8, light.radius * radiusScale),
+      worldY: light.worldY + (waveB * Math.max(1, light.radius) * 0.015),
+    };
   }
 
   function resolveLightAnchor(obj, light) {
@@ -853,9 +1545,24 @@ function exportRuntimeMain() {
     }).filter(Boolean);
   }
 
+  function getRenderLights(lighting, lightingPalette) {
+    var resolvedLighting = normalizeSceneLighting(lighting);
+    var palette = lightingPalette || resolveLightingPalette(resolvedLighting);
+    return getActiveLights().map(function(light) {
+      var flicker = resolveLightFlicker(light, resolvedLighting, elapsed);
+      return Object.assign({}, light, {
+        rgb: resolveLightRenderRgb(light.rgb, palette),
+        intensity: flicker.intensity,
+        radius: flicker.radius,
+        worldY: flicker.worldY,
+      });
+    });
+  }
+
   function buildLightingSignature() {
     sceneLighting = resolveLightingSettings(currentScene);
-    var lights = getActiveLights().map(function(light) {
+    var lightingPalette = resolveLightingPalette(sceneLighting);
+    var lights = getRenderLights(sceneLighting, lightingPalette).map(function(light) {
       return [
         light.id,
         Math.round(light.worldX * 10) / 10,
@@ -869,11 +1576,19 @@ function exportRuntimeMain() {
     }).sort();
     return JSON.stringify({
       enabled: sceneLighting.enabled,
+      mode: sceneLighting.mode,
+      flicker: sceneLighting.flicker,
+      volumetric: sceneLighting.volumetric,
+      fogBoost: sceneLighting.fogBoost,
+      dither: sceneLighting.dither,
+      vignette: sceneLighting.vignette,
+      colorPreset: sceneLighting.colorPreset,
       ambientColor: sceneLighting.ambientColor,
       ambientIntensity: sceneLighting.ambientIntensity,
       overlayOpacity: sceneLighting.overlayOpacity,
       fogColor: sceneLighting.fogColor,
       fogDensity: sceneLighting.fogDensity,
+      animationTick: sceneLighting.flicker ? Math.floor(elapsed * 8) : 0,
       lights: lights,
     });
   }
@@ -886,9 +1601,10 @@ function exportRuntimeMain() {
     return clamp01(intensity) * Math.pow(remaining, exponent);
   }
 
-  function apply3DLighting(baseRgb, samplePoint, lights) {
+  function apply3DLighting(baseRgb, samplePoint, lights, lightingPalette) {
     if (!sceneLighting.enabled) return baseRgb.slice();
-    var ambientRgb = parseHexColor(sceneLighting.ambientColor, [11, 18, 32]);
+    var palette = lightingPalette || resolveLightingPalette(sceneLighting);
+    var ambientRgb = palette.ambientRgb;
     var ambient = clamp01(sceneLighting.ambientIntensity);
     var next = [
       baseRgb[0] * (0.18 + ambient * 0.82) + ambientRgb[0] * (1 - ambient) * 0.08,
@@ -908,48 +1624,151 @@ function exportRuntimeMain() {
     });
   }
 
+  function applyLightingDither(overlayCtx, width, height, strength) {
+    var pattern = ensureLightingPattern(overlayCtx);
+    if (!pattern) return;
+    overlayCtx.save();
+    overlayCtx.globalCompositeOperation = 'destination-out';
+    overlayCtx.globalAlpha = clamp01(strength);
+    overlayCtx.fillStyle = pattern;
+    overlayCtx.fillRect(0, 0, width, height);
+    overlayCtx.restore();
+  }
+
+  function applyLightingVignette(overlayCtx, lightingPalette, width, height, strength) {
+    if (strength <= 0) return;
+    var vignette = overlayCtx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.12,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72
+    );
+    vignette.addColorStop(0, rgbaString(lightingPalette.fogRgb, 0));
+    vignette.addColorStop(0.68, rgbaString(lightingPalette.fogRgb, strength * 0.18));
+    vignette.addColorStop(1, rgbaString(lightingPalette.fogRgb, strength * 0.62));
+    overlayCtx.save();
+    overlayCtx.globalCompositeOperation = 'source-over';
+    overlayCtx.fillStyle = vignette;
+    overlayCtx.fillRect(0, 0, width, height);
+    overlayCtx.restore();
+  }
+
   function renderFrame2DLighting() {
     if (!ctx2d || !sceneLighting.enabled) return;
-    var ambientRgb = parseHexColor(sceneLighting.ambientColor, [11, 18, 32]);
-    var lights = getActiveLights();
-    var overlayAlpha = clamp01(sceneLighting.overlayOpacity * (1 - (sceneLighting.ambientIntensity * 0.6)));
-
-    ctx2d.save();
-    ctx2d.fillStyle = rgbaString(ambientRgb, overlayAlpha);
-    ctx2d.fillRect(0, 0, canvas2d.width, canvas2d.height);
-    if (lights.length > 0) {
-      ctx2d.globalCompositeOperation = 'destination-out';
-      lights.forEach(function(light) {
-        var radius = Math.max(8, light.radius);
-        var sx = light.worldX - viewX;
-        var sy = light.worldY - viewY;
-        var innerRadius = Math.max(0, radius * (0.12 + ((1 - light.falloff) * 0.18)));
-        var alpha = clamp01(0.92 * light.intensity);
-        var cutout = ctx2d.createRadialGradient(sx, sy, innerRadius, sx, sy, radius);
-        cutout.addColorStop(0, 'rgba(0, 0, 0, ' + alpha + ')');
-        cutout.addColorStop(Math.min(0.68, 0.2 + (light.falloff * 0.48)), 'rgba(0, 0, 0, ' + (alpha * 0.42) + ')');
-        cutout.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx2d.fillStyle = cutout;
-        ctx2d.beginPath();
-        ctx2d.arc(sx, sy, radius, 0, Math.PI * 2);
-        ctx2d.fill();
-      });
-      ctx2d.globalCompositeOperation = 'lighter';
-      lights.forEach(function(light) {
-        var radius = Math.max(8, light.radius * 0.95);
-        var sx = light.worldX - viewX;
-        var sy = light.worldY - viewY;
-        var glow = ctx2d.createRadialGradient(sx, sy, 0, sx, sy, radius);
-        glow.addColorStop(0, rgbaString(light.rgb, light.intensity * 0.24));
-        glow.addColorStop(0.4, rgbaString(light.rgb, light.intensity * 0.14));
-        glow.addColorStop(1, rgbaString(light.rgb, 0));
-        ctx2d.fillStyle = glow;
-        ctx2d.beginPath();
-        ctx2d.arc(sx, sy, radius, 0, Math.PI * 2);
-        ctx2d.fill();
-      });
+    var surface = ensureLightingSurface(canvas2d.width, canvas2d.height);
+    if (!surface) return;
+    var overlayCtx = surface.ctx;
+    var lightingPalette = resolveLightingPalette(sceneLighting);
+    var ambientRgb = lightingPalette.ambientRgb;
+    var fogRgb = lightingPalette.fogRgb;
+    var lights = getRenderLights(sceneLighting, lightingPalette);
+    var renderView = getRenderView();
+    var pixelMode = sceneLighting.mode !== LIGHTING_MODE_SOFT;
+    var worldElementCount = getWorldElements().length;
+    var visibleObjects = Array.isArray(gameObjects)
+      ? gameObjects.filter(function(obj) { return !obj || !obj.components || !obj.components.Render || obj.components.Render.visible !== false; }).length
+      : 0;
+    var hasFilledCells = false;
+    if (Array.isArray(world && world.grid)) {
+      for (var rowIndex = 0; rowIndex < world.grid.length && !hasFilledCells; rowIndex += 1) {
+        var row = Array.isArray(world.grid[rowIndex]) ? world.grid[rowIndex] : [];
+        for (var colIndex = 0; colIndex < row.length; colIndex += 1) {
+          if (normalizeCellTypeId(row[colIndex]) !== 'empty') {
+            hasFilledCells = true;
+            break;
+          }
+        }
+      }
     }
-    ctx2d.restore();
+    var isEffectivelyEmptyScene = lights.length === 0 && visibleObjects === 0 && !hasFilledCells && worldElementCount === 0;
+    var baseOverlayAlpha = clamp01(sceneLighting.overlayOpacity * (1 - (sceneLighting.ambientIntensity * 0.6)));
+    var overlayAlpha = isEffectivelyEmptyScene ? Math.min(baseOverlayAlpha, 0.28) : baseOverlayAlpha;
+    var fogBoostAlpha = clamp01((0.08 + (overlayAlpha * 0.18)) * sceneLighting.fogBoost);
+
+    overlayCtx.save();
+    overlayCtx.clearRect(0, 0, canvas2d.width, canvas2d.height);
+    overlayCtx.fillStyle = rgbaString(ambientRgb, overlayAlpha);
+    overlayCtx.fillRect(0, 0, canvas2d.width, canvas2d.height);
+    if (fogBoostAlpha > 0) {
+      overlayCtx.fillStyle = rgbaString(fogRgb, fogBoostAlpha);
+      overlayCtx.fillRect(0, 0, canvas2d.width, canvas2d.height);
+    }
+    if (lights.length > 0) {
+      overlayCtx.globalCompositeOperation = 'destination-out';
+      lights.forEach(function(light) {
+        var radius = Math.max(8, pixelMode ? Math.round(light.radius) : light.radius);
+        var sx = pixelMode ? Math.round(light.worldX - renderView.x) : light.worldX - renderView.x;
+        var sy = pixelMode ? Math.round(light.worldY - renderView.y) : light.worldY - renderView.y;
+        var innerRadius = pixelMode
+          ? Math.max(0, Math.round(radius * 0.5))
+          : Math.max(0, radius * (0.12 + ((1 - light.falloff) * 0.18)));
+        var alpha = clamp01(0.92 * light.intensity);
+        var cutout = overlayCtx.createRadialGradient(sx, sy, innerRadius, sx, sy, radius);
+        cutout.addColorStop(0, 'rgba(0, 0, 0, ' + alpha + ')');
+        if (pixelMode) {
+          cutout.addColorStop(0.42, 'rgba(0, 0, 0, ' + alpha + ')');
+          cutout.addColorStop(0.43, 'rgba(0, 0, 0, ' + (alpha * 0.46) + ')');
+          cutout.addColorStop(0.72, 'rgba(0, 0, 0, ' + (alpha * 0.46) + ')');
+          cutout.addColorStop(0.73, 'rgba(0, 0, 0, 0)');
+        } else {
+          cutout.addColorStop(Math.min(0.68, 0.2 + (light.falloff * 0.48)), 'rgba(0, 0, 0, ' + (alpha * 0.42) + ')');
+        }
+        cutout.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        overlayCtx.fillStyle = cutout;
+        overlayCtx.beginPath();
+        overlayCtx.arc(sx, sy, radius, 0, Math.PI * 2);
+        overlayCtx.fill();
+      });
+      overlayCtx.globalCompositeOperation = 'lighter';
+      lights.forEach(function(light) {
+        var radius = Math.max(8, pixelMode ? Math.round(light.radius * 0.9) : light.radius * 0.95);
+        var sx = pixelMode ? Math.round(light.worldX - renderView.x) : light.worldX - renderView.x;
+        var sy = pixelMode ? Math.round(light.worldY - renderView.y) : light.worldY - renderView.y;
+        var glow = overlayCtx.createRadialGradient(sx, sy, 0, sx, sy, radius);
+        glow.addColorStop(0, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.16 : 0.24)));
+        if (pixelMode) {
+          glow.addColorStop(0.24, rgbaString(light.rgb, light.intensity * 0.16));
+          glow.addColorStop(0.25, rgbaString(light.rgb, light.intensity * 0.08));
+          glow.addColorStop(0.48, rgbaString(light.rgb, light.intensity * 0.08));
+          glow.addColorStop(0.49, rgbaString(light.rgb, 0));
+        } else {
+          glow.addColorStop(0.4, rgbaString(light.rgb, light.intensity * 0.14));
+        }
+        glow.addColorStop(1, rgbaString(light.rgb, 0));
+        overlayCtx.fillStyle = glow;
+        overlayCtx.beginPath();
+        overlayCtx.arc(sx, sy, radius, 0, Math.PI * 2);
+        overlayCtx.fill();
+      });
+      if (sceneLighting.volumetric) {
+        lights.forEach(function(light) {
+          var sx = pixelMode ? Math.round(light.worldX - renderView.x) : light.worldX - renderView.x;
+          var sy = pixelMode ? Math.round(light.worldY - renderView.y) : light.worldY - renderView.y;
+          var beamWidth = Math.max(10, light.radius * 0.58);
+          var beamHeight = Math.max(14, light.radius * 1.25);
+          var beam = overlayCtx.createLinearGradient(sx, sy - (beamHeight * 0.8), sx, sy + (beamHeight * 0.35));
+          beam.addColorStop(0, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.06 : 0.11)));
+          beam.addColorStop(0.55, rgbaString(light.rgb, light.intensity * (pixelMode ? 0.03 : 0.07)));
+          beam.addColorStop(1, rgbaString(light.rgb, 0));
+          overlayCtx.save();
+          overlayCtx.fillStyle = beam;
+          overlayCtx.beginPath();
+          overlayCtx.ellipse(sx, sy - (beamHeight * 0.18), beamWidth, beamHeight, 0, 0, Math.PI * 2);
+          overlayCtx.fill();
+          overlayCtx.restore();
+        });
+      }
+    }
+    overlayCtx.restore();
+    if (sceneLighting.dither) {
+      applyLightingDither(overlayCtx, canvas2d.width, canvas2d.height, 0.08 + (sceneLighting.fogBoost * 0.08) + (pixelMode ? 0.02 : 0));
+    }
+    if (sceneLighting.vignette > 0) {
+      applyLightingVignette(overlayCtx, lightingPalette, canvas2d.width, canvas2d.height, sceneLighting.vignette);
+    }
+    ctx2d.drawImage(surface.canvas, 0, 0, canvas2d.width, canvas2d.height);
   }
 
   function pushColoredQuad(positions, colors, a, b, c, d, rgb) {
@@ -969,7 +1788,8 @@ function exportRuntimeMain() {
   function build3DMesh() {
     var positions = [];
     var colors = [];
-    var activeLights = getActiveLights();
+    var lightingPalette = resolveLightingPalette(sceneLighting);
+    var activeLights = getRenderLights(sceneLighting, lightingPalette);
     var metrics = resolveWorldMetrics(world, CELL_SIZE);
     if (!metrics) {
       return { positions: new Float32Array(0), colors: new Float32Array(0), farPlane: 600 };
@@ -984,8 +1804,8 @@ function exportRuntimeMain() {
     var minZ = metrics.minY;
     var maxX = metrics.maxX;
     var maxZ = metrics.maxY;
-    var floorLit = apply3DLighting(floorColor, [(minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5], []);
-    var ceilingLit = apply3DLighting(ceilingColor, [(minX + maxX) * 0.5, wallHeight, (minZ + maxZ) * 0.5], []);
+    var floorLit = apply3DLighting(floorColor, [(minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5], [], lightingPalette);
+    var ceilingLit = apply3DLighting(ceilingColor, [(minX + maxX) * 0.5, wallHeight, (minZ + maxZ) * 0.5], [], lightingPalette);
 
     pushColoredQuad(positions, colors, [minX, 0, minZ], [maxX, 0, minZ], [maxX, 0, maxZ], [minX, 0, maxZ], floorLit);
     pushColoredQuad(positions, colors, [minX, wallHeight, maxZ], [maxX, wallHeight, maxZ], [maxX, wallHeight, minZ], [minX, wallHeight, minZ], ceilingLit);
@@ -1001,16 +1821,16 @@ function exportRuntimeMain() {
         var z0 = y * metrics.cellSize;
         var z1 = z0 + metrics.cellSize;
         if (!isCollidableCell(readWorldCell(world, x, y - 1))) {
-          pushColoredQuad(positions, colors, [x0, 0, z0], [x1, 0, z0], [x1, wallHeight, z0], [x0, wallHeight, z0], apply3DLighting(shadeRgb(baseColor, 1), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z0], activeLights));
+          pushColoredQuad(positions, colors, [x0, 0, z0], [x1, 0, z0], [x1, wallHeight, z0], [x0, wallHeight, z0], apply3DLighting(shadeRgb(baseColor, 1), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z0], activeLights, lightingPalette));
         }
         if (!isCollidableCell(readWorldCell(world, x, y + 1))) {
-          pushColoredQuad(positions, colors, [x1, 0, z1], [x0, 0, z1], [x0, wallHeight, z1], [x1, wallHeight, z1], apply3DLighting(shadeRgb(baseColor, 0.82), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z1], activeLights));
+          pushColoredQuad(positions, colors, [x1, 0, z1], [x0, 0, z1], [x0, wallHeight, z1], [x1, wallHeight, z1], apply3DLighting(shadeRgb(baseColor, 0.82), [x0 + (metrics.cellSize * 0.5), wallHeight * 0.5, z1], activeLights, lightingPalette));
         }
         if (!isCollidableCell(readWorldCell(world, x - 1, y))) {
-          pushColoredQuad(positions, colors, [x0, 0, z1], [x0, 0, z0], [x0, wallHeight, z0], [x0, wallHeight, z1], apply3DLighting(shadeRgb(baseColor, 0.7), [x0, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], activeLights));
+          pushColoredQuad(positions, colors, [x0, 0, z1], [x0, 0, z0], [x0, wallHeight, z0], [x0, wallHeight, z1], apply3DLighting(shadeRgb(baseColor, 0.7), [x0, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], activeLights, lightingPalette));
         }
         if (!isCollidableCell(readWorldCell(world, x + 1, y))) {
-          pushColoredQuad(positions, colors, [x1, 0, z0], [x1, 0, z1], [x1, wallHeight, z1], [x1, wallHeight, z0], apply3DLighting(shadeRgb(baseColor, 0.9), [x1, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], activeLights));
+          pushColoredQuad(positions, colors, [x1, 0, z0], [x1, 0, z1], [x1, wallHeight, z1], [x1, wallHeight, z0], apply3DLighting(shadeRgb(baseColor, 0.9), [x1, wallHeight * 0.5, z0 + (metrics.cellSize * 0.5)], activeLights, lightingPalette));
         }
       }
     }
@@ -1191,9 +2011,13 @@ function exportRuntimeMain() {
     var width = canvas3d.width || 960;
     var height = canvas3d.height || 540;
     var camera = render3D.camera || {};
-    var clear = parseHexColor(sceneLighting.enabled ? sceneLighting.fogColor : ((render3D.options && render3D.options.clearColor) || '#07111d'), [7, 17, 29]);
-    var fogColor = parseHexColor(sceneLighting.fogColor || '#07111d', [7, 17, 29]);
-    var fogDensity = sceneLighting.enabled ? clamp01(sceneLighting.fogDensity) : 0.65;
+    var lightingPalette = resolveLightingPalette(sceneLighting);
+    var defaultClear = parseHexColor((render3D.options && render3D.options.clearColor) || '#07111d', [7, 17, 29]);
+    var fogColor = lightingPalette.fogRgb;
+    var clear = sceneLighting.enabled
+      ? mixRgb(defaultClear, fogColor, 0.78 + (sceneLighting.fogBoost * 0.18))
+      : defaultClear;
+    var fogDensity = sceneLighting.enabled ? clamp01(sceneLighting.fogDensity + (sceneLighting.fogBoost * 0.28)) : 0.65;
     var eye = [
       Number.isFinite(camera.x) ? camera.x : CELL_SIZE * 1.5,
       Number.isFinite(camera.y) ? camera.y : CELL_SIZE * 0.72,
@@ -1279,7 +2103,6 @@ function exportRuntimeMain() {
       var obj = gameObjects[i];
       var collision = (obj.components && obj.components.Collision) || {};
       if (collision.enabled === false || collision.isTrigger) continue;
-      if (typeof obj.grounded === 'boolean') obj.grounded = false;
       var iterations = 0;
       while (iterations < 4) {
         iterations += 1;
@@ -1322,19 +2145,25 @@ function exportRuntimeMain() {
     var cols = Number.isFinite(world.cols) ? world.cols : ((grid[0] && grid[0].length) || 0);
     var offsetX = Number.isFinite(world.offsetX) ? world.offsetX : 0;
     var offsetY = Number.isFinite(world.offsetY) ? world.offsetY : 0;
-    var cellLayers = ((project.layers && project.layers.cells) || [])
+    var layers = (project.layers && project.layers.cells) || [];
+    var baseLayer = layers.length ? layers[0].id : null;
+    var cellLayers = layers
       .filter(function(layer) { return layer.visible !== false; })
       .sort(function(a, b) { return (a.order || 0) - (b.order || 0); });
-    if (!cellLayers.length) cellLayers = [{ id: null }];
+    if (!layers.length) cellLayers = [{ id: null }];
+    var minX = Math.max(0, Math.floor(drawViewX / CELL_SIZE) - offsetX - 1);
+    var minY = Math.max(0, Math.floor(drawViewY / CELL_SIZE) - offsetY - 1);
+    var maxX = Math.min(cols, Math.ceil((drawViewX + canvas2d.width) / CELL_SIZE) - offsetX + 1);
+    var maxY = Math.min(rows, Math.ceil((drawViewY + canvas2d.height) / CELL_SIZE) - offsetY + 1);
 
     for (var layerIndex = 0; layerIndex < cellLayers.length; layerIndex += 1) {
       var layer = cellLayers[layerIndex];
-      for (var y = 0; y < rows; y += 1) {
-        for (var x = 0; x < cols; x += 1) {
+      for (var y = minY; y < maxY; y += 1) {
+        for (var x = minX; x < maxX; x += 1) {
           var cell = grid[y] && grid[y][x];
           var type = resolveCellType(cell);
           if (!type || type.id === 'empty') continue;
-          var typeLayer = type.layerId || null;
+          var typeLayer = type.layerId || baseLayer;
           if (layer.id !== typeLayer) continue;
           var px = (x + offsetX) * CELL_SIZE - drawViewX;
           var py = (y + offsetY) * CELL_SIZE - drawViewY;
@@ -1342,25 +2171,61 @@ function exportRuntimeMain() {
           if (img && img.complete && img.naturalWidth > 0) {
             ctx2d.drawImage(img, px, py, CELL_SIZE, CELL_SIZE);
           } else {
-            ctx2d.fillStyle = type.color || '#334155';
+            ctx2d.fillStyle = type.color || '#475569';
             ctx2d.fillRect(px, py, CELL_SIZE, CELL_SIZE);
+            ctx2d.fillStyle = 'rgba(255, 255, 255, 0.08)';
+            ctx2d.fillRect(px + 1, py + 1, CELL_SIZE - 2, 3);
+            ctx2d.fillStyle = 'rgba(15, 23, 42, 0.22)';
+            ctx2d.fillRect(px + 1, py + CELL_SIZE - 4, CELL_SIZE - 2, 3);
           }
+          ctx2d.strokeStyle = type.collision ? 'rgba(248, 250, 252, 0.42)' : 'rgba(226, 232, 240, 0.16)';
+          ctx2d.lineWidth = 1;
+          ctx2d.strokeRect(px + 0.5, py + 0.5, CELL_SIZE - 1, CELL_SIZE - 1);
         }
       }
     }
   }
 
-  function drawObjects(drawViewX, drawViewY) {
+  function drawWorldElements(drawViewX, drawViewY) {
     if (!ctx2d) return;
-    var objectLayers = ((project.layers && project.layers.objects) || [])
-      .filter(function(layer) { return layer.visible !== false; })
-      .sort(function(a, b) { return (a.order || 0) - (b.order || 0); });
-    gameObjects.slice().sort(function(a, b) {
+    getWorldElements().forEach(function(el) {
+      var cellX = Number.isFinite(el && el.x) ? el.x : null;
+      var cellY = Number.isFinite(el && el.y) ? el.y : null;
+      if (!Number.isFinite(cellX) || !Number.isFinite(cellY)) return;
+      var px = cellX * CELL_SIZE - drawViewX;
+      var py = cellY * CELL_SIZE - drawViewY;
+      var kind = String((el && el.kind) || 'element').trim();
+      var badge = kind ? kind.charAt(0).toUpperCase() : 'E';
+      ctx2d.fillStyle = 'rgba(245, 158, 11, 0.92)';
+      ctx2d.fillRect(px + 2, py + 2, CELL_SIZE - 4, CELL_SIZE - 4);
+      ctx2d.strokeStyle = 'rgba(255, 251, 235, 0.95)';
+      ctx2d.lineWidth = 1.5;
+      ctx2d.strokeRect(px + 2.5, py + 2.5, CELL_SIZE - 5, CELL_SIZE - 5);
+      ctx2d.fillStyle = '#fff7ed';
+      ctx2d.font = 'bold 11px sans-serif';
+      ctx2d.textAlign = 'center';
+      ctx2d.fillText(badge, px + CELL_SIZE * 0.5, py + CELL_SIZE * 0.5 + 4);
+    });
+  }
+
+  function drawObjects(drawViewX, drawViewY) {
+    var visibleObjects;
+    var viewWidth;
+    var viewHeight;
+    if (!ctx2d) return;
+    viewWidth = canvas2d ? canvas2d.width : 960;
+    viewHeight = canvas2d ? canvas2d.height : 540;
+    visibleObjects = queryObjectSpatialIndex(
+      objectSpatialIndex,
+      drawViewX - PLAY_OBJECT_CULL_MARGIN,
+      drawViewY - PLAY_OBJECT_CULL_MARGIN,
+      drawViewX + viewWidth + PLAY_OBJECT_CULL_MARGIN,
+      drawViewY + viewHeight + PLAY_OBJECT_CULL_MARGIN
+    );
+    visibleObjects.sort(function(a, b) {
       var ar = (a.components && a.components.Render) || {};
       var br = (b.components && b.components.Render) || {};
-      var ao = objectLayers.find(function(layer) { return layer.id === ar.layerId; });
-      var bo = objectLayers.find(function(layer) { return layer.id === br.layerId; });
-      var layerDelta = ((ao && ao.order) || 0) - ((bo && bo.order) || 0);
+      var layerDelta = (objectLayerOrder.get(ar.layerId) || 0) - (objectLayerOrder.get(br.layerId) || 0);
       if (layerDelta !== 0) return layerDelta;
       return (ar.zIndex || 0) - (br.zIndex || 0);
     }).forEach(function(obj) {
@@ -1375,9 +2240,13 @@ function exportRuntimeMain() {
       var width = baseWidth * scaleX;
       var height = baseHeight * scaleY;
       var frameIds = Array.isArray(sprite.frameAssetIds) ? sprite.frameAssetIds : [];
-      var frameId = frameIds.length > 0
-        ? frameIds[Math.floor(elapsed * (sprite.fps || 8)) % frameIds.length]
-        : sprite.assetId;
+      var frameId = sprite.assetId;
+      if (frameIds.length) {
+        var frameIndex = typeof obj._frameIndex === 'number'
+          ? Math.min(obj._frameIndex, frameIds.length - 1)
+          : Math.floor(elapsed * (sprite.fps || 8)) % frameIds.length;
+        frameId = frameIds[frameIndex];
+      }
       var asset = frameId ? assetById.get(frameId) : null;
       var sourceAsset = asset && asset.sourceAssetId ? assetById.get(asset.sourceAssetId) : null;
       var src = (sourceAsset && (sourceAsset.previewUrl || sourceAsset.url || sourceAsset.src))
@@ -1385,8 +2254,9 @@ function exportRuntimeMain() {
       var drawn = false;
 
       ctx2d.save();
-      ctx2d.translate(obj.x - drawViewX + width * 0.5, obj.y - drawViewY + height * 0.5);
+      ctx2d.translate(Math.round(obj.x - drawViewX + width * 0.5), Math.round(obj.y - drawViewY + height * 0.5));
       ctx2d.rotate((rotation * Math.PI) / 180);
+      ctx2d.scale(scaleX, scaleY);
 
       if (src) {
         if (!images.has(src)) {
@@ -1415,16 +2285,17 @@ function exportRuntimeMain() {
 
   function renderFrame2D() {
     if (!ctx2d || !canvas2d) return;
+    var renderView = getRenderView();
+    ctx2d.imageSmoothingEnabled = false;
     ctx2d.clearRect(0, 0, canvas2d.width, canvas2d.height);
-    ctx2d.fillStyle = '#0b1220';
+    ctx2d.fillStyle = window.__KOZ_DISPLAY__.backgroundColor;
     ctx2d.fillRect(0, 0, canvas2d.width, canvas2d.height);
-    drawWorld(viewX, viewY);
-    drawObjects(viewX, viewY);
+    drawWorld(renderView.x, renderView.y);
+    drawWorldElements(renderView.x, renderView.y);
+    drawObjects(renderView.x, renderView.y);
+    if (particleSystem) particleSystem.renderWorld(ctx2d, renderView.x, renderView.y);
     renderFrame2DLighting();
-    ctx2d.fillStyle = '#e2e8f0';
-    ctx2d.font = '11px sans-serif';
-    ctx2d.textAlign = 'left';
-    ctx2d.fillText('EXPORT | ' + elapsed.toFixed(1) + 's', 8, 16);
+    if (particleSystem) particleSystem.renderScreen(ctx2d);
   }
 
   function renderFrame() {
@@ -1478,8 +2349,7 @@ function exportRuntimeMain() {
         }
         if (!scripts[binding.scriptId]) return;
         try {
-          var src = scripts[binding.scriptId].source || '';
-          var factory = new Function('return (function(self, props, console, keyIsDown, LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW, SPACE){' + src + '; return { onInit: typeof onInit === "function" ? onInit : null, onUpdate: typeof onUpdate === "function" ? onUpdate : null }; })')();
+          var factory = compileScriptFactory(scripts[binding.scriptId]);
           var props = binding.properties ? clone(binding.properties) : {};
           var hooks = factory(obj, props, console, engine.keyIsDown, 37, 39, 38, 40, 32);
           scriptInstances.push({ obj: obj, hooks: hooks });
@@ -1494,14 +2364,18 @@ function exportRuntimeMain() {
     var nextScene = resolveScene(sceneId);
     activeSceneId = nextScene.id;
     currentScene = nextScene;
+    keys.clear();
     project.activeSceneId = nextScene.id;
     project.world = nextScene.world || project.world;
     project.objects = nextScene.objects || project.objects;
     world = clone(nextScene.world || project.world || {});
     gameObjects.splice(0, gameObjects.length, ...((nextScene.objects || project.objects || []).map(buildRuntimeObject)));
+    animator.reset();
+    rebuildObjectSpatialIndex(objectSpatialIndex, gameObjects);
     sceneLighting = resolveLightingSettings(nextScene);
     scriptInstances = [];
     pendingSceneId = null;
+    if (particleSystem) particleSystem.clear();
     if (audioSystem && audioSystem.api) audioSystem.api.stopAll();
     clearActiveCss();
     if (uiManager && typeof uiManager.clear === 'function') uiManager.clear();
@@ -1538,16 +2412,32 @@ function exportRuntimeMain() {
 
   (Array.isArray(project.scripts) ? project.scripts : []).forEach(function(script) {
     if (!script || !script.id) return;
-    if (script.language === 'css') {
+    var language = script.language || 'javascript';
+    if (language === 'css') {
       cssScripts[script.id] = script;
       return;
     }
-    if (script.language && script.language !== 'javascript') return;
+    if (language !== 'javascript' && language !== 'ui') return;
     scripts[script.id] = script;
   });
 
-  uiManager = createUiManager(uiRoot);
+  // Detect Tailwind usage — only activate if any CSS script contains Tailwind syntax
+  var twRe = /@apply\s|@tailwind\s|@import\s+["']tailwindcss["']|@theme\s/;
+  Object.keys(cssScripts).forEach(function(id) {
+    if (!tailwindActive && twRe.test(String(cssScripts[id].source || ''))) tailwindActive = true;
+  });
+
+  uiManager = createKozUIManager({
+    rootRef: { current: uiRoot },
+    onLog: function(entry) { console.error(entry.message); },
+    getContext: function() {
+      var scene = resolveRuntimeScene(activeSceneId);
+      return { elapsed: elapsed, sceneId: scene.id, sceneName: scene.name, gameState: readGameState() };
+    },
+  });
   audioSystem = createAudioSystem(assetById, gameObjects);
+  storageApi = createStorageApi(project);
+  particleSystem = createParticleSystem();
   renderer3dController = createRenderer3DController();
   engine = {
     elapsed: 0,
@@ -1555,12 +2445,18 @@ function exportRuntimeMain() {
     gameObjects: gameObjects,
     uiManager: uiManager,
     audio: audioSystem.api,
+    storage: storageApi,
+    save: storageApi,
+    particles: particleSystem.api,
+    animator: animator.api,
     renderer3d: renderer3dController,
     sceneManager: null,
     lightingManager: null,
     lighting: null,
-    findObject: function(id) { return gameObjects.find(function(obj) { return obj.id === id; }) || null; },
-    findObjectsByType: function(type) { return gameObjects.filter(function(obj) { return obj.type === type; }); },
+    findObject: function(value) { return findObject(value); },
+    findObjectById: function(value) { return findObjectById(value); },
+    findObjectsByType: function(type) { return findObjectsByType(type); },
+    findObjectByType: function(type) { return findObjectsByType(type)[0] || null; },
     keyIsDown: function(code) { return keys.has(code); },
     viewport: {
       width: activeCanvas ? activeCanvas.width : 960,
@@ -1705,18 +2601,7 @@ function exportRuntimeMain() {
     }
     engine.sceneId = activeSceneId;
 
-    for (var clipIndex = 0; clipIndex < animClips.length; clipIndex += 1) {
-      var clip = animClips[clipIndex];
-      if (!clip || !Array.isArray(clip.tracks)) continue;
-      var duration = clip.duration || 1;
-      var time = clip.loop ? (elapsed % duration) : Math.min(elapsed, duration);
-      for (var trackIndex = 0; trackIndex < clip.tracks.length; trackIndex += 1) {
-        var track = clip.tracks[trackIndex];
-        var targetObject = gameObjects.find(function(obj) { return obj.id === track.targetObjectId; });
-        if (!targetObject || !track.keyframes || track.keyframes.length === 0) continue;
-        targetObject[track.property] = sampleTrack(track, time);
-      }
-    }
+    animator.update(dt, elapsed);
 
     engine.world = createWorldApi();
     if (engine.world) {
@@ -1732,7 +2617,13 @@ function exportRuntimeMain() {
 
     var prePositions = gameObjects.map(function(obj) {
       var t = (obj.components && obj.components.Transform) || {};
-      return { x: obj.x, y: obj.y, tx: t.x, ty: t.y };
+      return {
+        tx: t.x,
+        ty: t.y,
+        transformRotation: t.rotation,
+        transformScaleX: t.scaleX,
+        transformScaleY: t.scaleY,
+      };
     });
 
     scriptInstances.forEach(function(inst) {
@@ -1752,20 +2643,43 @@ function exportRuntimeMain() {
     }
 
     gameObjects.forEach(function(obj, index) {
+      var sprite;
+      var spriteWidth;
+      var spriteHeight;
+      var scaleX;
+      var scaleY;
       if (!obj.components || !obj.components.Transform) return;
       var pre = prePositions[index];
       if (Number.isFinite(obj.components.Transform.x) && obj.components.Transform.x !== pre.tx) obj.x = obj.components.Transform.x;
       if (Number.isFinite(obj.components.Transform.y) && obj.components.Transform.y !== pre.ty) obj.y = obj.components.Transform.y;
+      if (Number.isFinite(obj.components.Transform.rotation) && obj.components.Transform.rotation !== pre.transformRotation) obj.rotation = obj.components.Transform.rotation;
+      if (Number.isFinite(obj.components.Transform.scaleX) && obj.components.Transform.scaleX !== pre.transformScaleX) obj.scaleX = obj.components.Transform.scaleX;
+      if (Number.isFinite(obj.components.Transform.scaleY) && obj.components.Transform.scaleY !== pre.transformScaleY) obj.scaleY = obj.components.Transform.scaleY;
       obj.components.Transform.x = obj.x;
       obj.components.Transform.y = obj.y;
+      obj.components.Transform.rotation = obj.rotation;
+      obj.components.Transform.scaleX = obj.scaleX;
+      obj.components.Transform.scaleY = obj.scaleY;
+      sprite = (obj.components && obj.components.Sprite) || {};
+      spriteWidth = Number.isFinite(sprite.width) ? sprite.width : 32;
+      spriteHeight = Number.isFinite(sprite.height) ? sprite.height : 32;
+      scaleX = Number.isFinite(obj.scaleX) ? obj.scaleX : 1;
+      scaleY = Number.isFinite(obj.scaleY) ? obj.scaleY : 1;
+      obj.width = spriteWidth * scaleX;
+      obj.height = spriteHeight * scaleY;
     });
 
     resolveCellCollisions();
+    if (particleSystem) particleSystem.update(dt, gameObjects);
     gameObjects.forEach(function(obj) {
       if (!obj.components || !obj.components.Transform) return;
       obj.components.Transform.x = obj.x;
       obj.components.Transform.y = obj.y;
+      obj.components.Transform.rotation = obj.rotation;
+      obj.components.Transform.scaleX = obj.scaleX;
+      obj.components.Transform.scaleY = obj.scaleY;
     });
+    syncObjectSpatialIndex(objectSpatialIndex, gameObjects);
 
     var camera = resolvePlayCamera(cameraConfig, gameObjects);
     if (audioSystem) audioSystem.updateListener(camera, gameObjects);
@@ -1787,11 +2701,64 @@ function exportRuntimeMain() {
     requestAnimationFrame(frame);
   }
 
-  window.addEventListener('keydown', function(event) { keys.add(event.keyCode); });
-  window.addEventListener('keyup', function(event) { keys.delete(event.keyCode); });
+  function resolveKeyCode(event) {
+    if (!event) return 0;
+    var numeric = Number(event.keyCode || event.which);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    var code = typeof event.code === 'string' ? event.code : '';
+    if (code === 'Space') return 32;
+    if (code === 'ArrowLeft') return 37;
+    if (code === 'ArrowUp') return 38;
+    if (code === 'ArrowRight') return 39;
+    if (code === 'ArrowDown') return 40;
+    if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
+    var key = typeof event.key === 'string' ? event.key : '';
+    if (key === ' ') return 32;
+    if (key === 'ArrowLeft') return 37;
+    if (key === 'ArrowUp') return 38;
+    if (key === 'ArrowRight') return 39;
+    if (key === 'ArrowDown') return 40;
+    if (/^[a-z]$/i.test(key)) return key.toUpperCase().charCodeAt(0);
+    return 0;
+  }
+
+  function isEditableTarget(target) {
+    return !!(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable));
+  }
+
+  function focusActiveCanvas() {
+    if (activeCanvas && typeof activeCanvas.focus === 'function') {
+      try { activeCanvas.focus({ preventScroll: true }); } catch (_err) { activeCanvas.focus(); }
+    }
+  }
+
+  var GAME_KEYS = [32, 37, 38, 39, 40];
+  window.addEventListener('keydown', function(event) {
+    var code = resolveKeyCode(event);
+    if (code) keys.add(code);
+    if (GAME_KEYS.indexOf(code) !== -1 && !isEditableTarget(event.target)) {
+      event.preventDefault();
+    }
+  }, true);
+  window.addEventListener('keyup', function(event) {
+    var code = resolveKeyCode(event);
+    if (code) keys.delete(code);
+    if (GAME_KEYS.indexOf(code) !== -1 && !isEditableTarget(event.target)) {
+      event.preventDefault();
+    }
+  }, true);
+  window.addEventListener('blur', function() {
+    keys.clear();
+  });
+  document.addEventListener('visibilitychange', function() {
+    if (document.hidden) keys.clear();
+  });
+  if (canvas2d) canvas2d.addEventListener('pointerdown', focusActiveCanvas);
+  if (canvas3d) canvas3d.addEventListener('pointerdown', focusActiveCanvas);
   window.addEventListener('beforeunload', function() {
     clearActiveCss();
     if (audioSystem) audioSystem.stopAll();
+    if (particleSystem) particleSystem.clear();
     if (uiManager && typeof uiManager.destroy === 'function') uiManager.destroy();
     if (render3D && render3D.runtime) destroyPlayWebGLRuntime(render3D.runtime);
   });
@@ -1799,42 +2766,213 @@ function exportRuntimeMain() {
   requestAnimationFrame(frame);
 }
 
-export function buildExportHtml(project, projectJson, target, options = {}) {
-  const safeJson = projectJson
+function normalizeExportResolution(resolution) {
+  const source = resolution && typeof resolution === 'object' ? resolution : {};
+  return {
+    width: Number.isFinite(source.width) && source.width > 0 ? Math.max(1, Math.round(source.width)) : 960,
+    height: Number.isFinite(source.height) && source.height > 0 ? Math.max(1, Math.round(source.height)) : 540,
+  };
+}
+
+function normalizeExportDisplay(display) {
+  const source = display && typeof display === 'object' ? display : {};
+  const scaleMode = typeof source.scaleMode === 'string' ? source.scaleMode.trim().toLowerCase() : '';
+  const normalizedScaleMode = ['contain', 'cover', 'stretch', 'native'].includes(scaleMode)
+    ? scaleMode
+    : 'contain';
+  const allowFullscreen = source.allowFullscreen !== false;
+  return {
+    scaleMode: normalizedScaleMode,
+    allowFullscreen,
+    showFullscreenButton: allowFullscreen && source.showFullscreenButton !== false,
+    backgroundColor: typeof source.backgroundColor === 'string' && /^[#a-z0-9(),.% +/-]+$/i.test(source.backgroundColor.trim())
+      ? source.backgroundColor.trim()
+      : '#0b1220',
+  };
+}
+
+export async function buildExportHtml(project, projectJson, target, options = {}) {
+  // Keep editable sources in project.json and compile a separate runtime copy.
+  const exportProject = JSON.parse(projectJson);
+  const scripts = exportProject.scripts || [];
+  const hasTS = scripts.some(s => s && s.language === 'typescript');
+  if (hasTS) {
+    const { transform: sucraseTransform } = await import('sucrase');
+    scripts.forEach(s => {
+      if (!s || s.language !== 'typescript') return;
+      try {
+        s.source = sucraseTransform(s.source || '', { transforms: ['typescript'] }).code;
+        s.language = 'javascript';
+      } catch (e) {
+        throw new Error(`Cannot compile TypeScript "${s.name || s.id}": ${e.message}`);
+      }
+    });
+  }
+  for (const script of scripts) {
+    if (!script || !['javascript', 'ui'].includes(script.language || 'javascript')) continue;
+    try {
+      compileGameScript(script.source || '');
+    } catch (error) {
+      throw new Error(`Cannot compile "${script.name || script.id}": ${error.message}`);
+    }
+  }
+  const safeJson = JSON.stringify(exportProject, null, options.minify ? 0 : 2)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026');
-  const title = (project && project.meta && project.meta.name) || 'Koz Game';
-  const width = project?.meta?.resolution?.width || 960;
-  const height = project?.meta?.resolution?.height || 540;
-  const runtimeSource = `(${exportRuntimeMain.toString()})();`;
+  const title = String(project.meta?.name || 'Koz Game')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const resolution = normalizeExportResolution(project && project.meta ? project.meta.resolution : null);
+  const display = normalizeExportDisplay(project && project.meta ? project.meta.display : null);
+  const width = resolution.width;
+  const height = resolution.height;
+  const safeDisplayJson = JSON.stringify(display)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+  const fullscreenButton = display.allowFullscreen && display.showFullscreenButton
+    ? '<button id="fullscreen-toggle" type="button">Fullscreen</button>'
+    : '';
+  const runtimeSource = `(${exportRuntimeMain.toString()})(${compileGameScript.toString()}, ${createAnimator.toString()}, ${createKozUIManager.toString()}, ${readGameState.toString()});`;
+  const pwaHead = target === 'pwa'
+    ? '<link rel="manifest" href="./manifest.json" /><meta name="theme-color" content="#0b1220" /><link rel="apple-touch-icon" href="./icon-192.png" />'
+    : '';
+  const serviceWorker = target === 'pwa' && options.pwaOfflineCache !== false
+    ? `<script>
+      if (location.protocol !== 'file:' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').catch(function(error) {
+          console.warn('Offline cache unavailable', error);
+        });
+      }
+    </script>`
+    : '';
+  const twRe = /@apply\s|@tailwind\s|@import\s+["']tailwindcss["']|@theme\s/;
+  const projectNeedsTailwind = (project.scripts || []).some(s => s && s.language === 'css' && twRe.test(s.source || ''));
+  const tailwindScript = projectNeedsTailwind
+    ? `<script>${tailwindBrowserJs.replace(/<\/script/gi, '<\\/script')}</script>\n  `
+    : '';
   const html = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${pwaHead}
   <title>${title}</title>
   <style>
-    html, body { margin: 0; width: 100%; height: 100%; background: #0b1220; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
-    #shell { width: 100%; height: 100%; display: grid; place-items: center; }
-    #stage { position: relative; width: min(100vw, ${width}px); height: min(100vh, ${height}px); display: grid; place-items: center; }
-    canvas { position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%; background: #111827; image-rendering: pixelated; display: block; }
+    html, body { margin: 0; width: 100%; height: 100%; background: ${display.backgroundColor}; color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
+    #shell { position: relative; width: 100%; height: 100%; display: grid; place-items: center; overflow: hidden; background: ${display.backgroundColor}; }
+    #stage { position: relative; display: grid; place-items: center; overflow: hidden; background: ${display.backgroundColor}; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: ${display.backgroundColor}; image-rendering: pixelated; display: block; }
     #game-3d { display: none; image-rendering: auto; }
     #ui-root { position: absolute; inset: 0; pointer-events: none; }
+    #ui-root, #ui-root * { box-sizing: border-box; }
+    #fullscreen-toggle {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      z-index: 5;
+      padding: 8px 12px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.78);
+      color: #e2e8f0;
+      cursor: pointer;
+      font: inherit;
+    }
   </style>
 </head>
 <body>
   <div id="shell">
+    ${fullscreenButton}
     <div id="stage">
       <canvas id="game-2d" width="${width}" height="${height}"></canvas>
       <canvas id="game-3d" width="${width}" height="${height}"></canvas>
       <div id="ui-root"></div>
     </div>
   </div>
-  <script>window.__KOZ_PROJECT__=${safeJson};</script>
-  <script>${runtimeSource}</script>
+  <script id="koz-project" type="application/json">${safeJson}</script>
+  <script>window.__KOZ_PROJECT__=JSON.parse(document.getElementById('koz-project').textContent);</script>
+  <script>
+    window.__KOZ_DISPLAY__=${safeDisplayJson};
+    (function() {
+      var shell = document.getElementById('shell');
+      var stage = document.getElementById('stage');
+      var fullscreenButton = document.getElementById('fullscreen-toggle');
+      var display = window.__KOZ_DISPLAY__ || {};
+      var resolution = { width: ${width}, height: ${height} };
+
+      function computeLayout(viewWidth, viewHeight) {
+        var widthScale = viewWidth / resolution.width;
+        var heightScale = viewHeight / resolution.height;
+        var stageWidth = resolution.width;
+        var stageHeight = resolution.height;
+        if (display.scaleMode === 'stretch') {
+          stageWidth = viewWidth;
+          stageHeight = viewHeight;
+        } else if (display.scaleMode === 'cover') {
+          var coverScale = Math.max(widthScale, heightScale);
+          stageWidth = resolution.width * coverScale;
+          stageHeight = resolution.height * coverScale;
+        } else if (display.scaleMode === 'contain') {
+          var containScale = Math.min(widthScale, heightScale);
+          stageWidth = resolution.width * containScale;
+          stageHeight = resolution.height * containScale;
+        }
+        return {
+          width: Math.max(1, Math.round(stageWidth)),
+          height: Math.max(1, Math.round(stageHeight)),
+        };
+      }
+
+      function applyLayout() {
+        if (!stage) return;
+        var hostWidth = shell && shell.clientWidth ? shell.clientWidth : (window.innerWidth || resolution.width);
+        var hostHeight = shell && shell.clientHeight ? shell.clientHeight : (window.innerHeight || resolution.height);
+        var layout = computeLayout(hostWidth, hostHeight);
+        stage.style.width = layout.width + 'px';
+        stage.style.height = layout.height + 'px';
+        stage.dataset.scaleMode = display.scaleMode || 'contain';
+      }
+
+      function syncFullscreenButton() {
+        if (!fullscreenButton) return;
+        fullscreenButton.textContent = document.fullscreenElement === shell ? 'Windowed' : 'Fullscreen';
+      }
+
+      function toggleFullscreen() {
+        if (display.allowFullscreen === false || !shell) return;
+        if (document.fullscreenElement === shell) {
+          if (typeof document.exitFullscreen === 'function') document.exitFullscreen().catch(function() {});
+          return;
+        }
+        if (typeof shell.requestFullscreen === 'function') shell.requestFullscreen().catch(function() {});
+      }
+
+      applyLayout();
+      syncFullscreenButton();
+      window.addEventListener('resize', applyLayout);
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', applyLayout);
+      document.addEventListener('fullscreenchange', function() {
+        applyLayout();
+        syncFullscreenButton();
+      });
+      if (fullscreenButton) fullscreenButton.addEventListener('click', toggleFullscreen);
+      window.addEventListener('keydown', function(event) {
+        if (display.allowFullscreen === false) return;
+        if (event.key === 'F11' || (event.altKey && event.key === 'Enter')) {
+          event.preventDefault();
+          toggleFullscreen();
+        }
+      });
+    })();
+  </script>
+  ${tailwindScript}<script>${runtimeSource}</script>
+  ${serviceWorker}
 </body>
 </html>`;
-  if (options && options.minify) return html.replace(/\n\s*/g, '');
+  // Vite already minifies the production runtime. Preserve script text exactly:
+  // line comments, ASI and multiline strings all depend on line boundaries.
+  if (options.minify) return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>|\n[ \t]*/gi,
+    (part) => part.startsWith('<') ? part : '');
   return html;
 }

@@ -4,12 +4,13 @@ import { javascript } from '@codemirror/lang-javascript';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { EditorState } from '@codemirror/state';
 import Modal from './Modal.jsx';
+import { resolveScriptFilePath } from '../lib/scriptPaths.js';
 
 const LANGUAGES = [
   { id: 'javascript', label: 'JavaScript' },
   { id: 'css', label: 'CSS Stylesheet' },
   { id: 'ui', label: 'UI Screen' },
-  { id: 'typescript', label: 'TypeScript (planned)' },
+  { id: 'typescript', label: 'TypeScript' },
   { id: 'lua', label: 'Lua (planned)' },
   { id: 'python', label: 'Python (planned)' },
 ];
@@ -105,6 +106,7 @@ function formatScriptSource(source, language) {
 export default function ScriptEditor({
   project,
   onUpdateScript,
+  onScriptSaved,
   onAddScript,
   onDeleteScript,
   selectedId: externalSelectedId,
@@ -153,7 +155,9 @@ export default function ScriptEditor({
         if (finalContent !== content) {
           onUpdateScript(script.id, { source: finalContent });
         }
-        await window.api.saveScript(projectPath, script.filePath, finalContent);
+        const result = await window.api.saveScript(projectPath, script.filePath, finalContent);
+        if (!result?.ok) throw new Error(result?.error || 'Could not save script');
+        onScriptSaved?.(script.id, finalContent);
         setLastSaved(new Date());
       } catch (err) {
         console.error('Failed to save script to file:', err);
@@ -161,7 +165,7 @@ export default function ScriptEditor({
         setIsSaving(false);
       }
     }, 500);
-  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript]);
+  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript, onScriptSaved]);
 
   // Immediate save (for focus loss)
   const immediateSaveToFile = useCallback(async (script, content) => {
@@ -178,27 +182,21 @@ export default function ScriptEditor({
       if (finalContent !== content) {
         onUpdateScript(script.id, { source: finalContent });
       }
-      await window.api.saveScript(projectPath, script.filePath, finalContent);
+      const result = await window.api.saveScript(projectPath, script.filePath, finalContent);
+      if (!result?.ok) throw new Error(result?.error || 'Could not save script');
+      onScriptSaved?.(script.id, finalContent);
       setLastSaved(new Date());
     } catch (err) {
       console.error('Failed to save script to file:', err);
     } finally {
       setIsSaving(false);
     }
-  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript]);
+  }, [hasFileSupport, projectPath, autoSaveScripts, formatOnSave, onUpdateScript, onScriptSaved]);
 
   // Open script in external editor
   const handleOpenInEditor = useCallback(async () => {
     if (!hasFileSupport || !selectedScript?.filePath) return;
-    // Compute the real absolute file path as used by the main process
-    let realPath = selectedScript.filePath;
-    if (!realPath.startsWith('/') && projectPath) {
-      let scriptsDir;
-      let folder = projectPath.endsWith('.json') ? projectPath.substring(0, projectPath.lastIndexOf('/')) : projectPath;
-      if (folder.endsWith('/scripts')) scriptsDir = folder;
-      else scriptsDir = folder + '/scripts';
-      realPath = scriptsDir + '/' + realPath;
-    }
+    const realPath = resolveScriptFilePath(projectPath, selectedScript.filePath);
     try {
       await window.api.openInEditor(realPath, {
         editor: preferredEditor,

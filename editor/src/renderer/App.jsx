@@ -1,61 +1,152 @@
-import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import Toolbar from './components/Toolbar.jsx';
+import React, { useState, useCallback, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
+import Toolbar, { WorldToolbar } from './components/Toolbar.jsx';
 import Viewport from './components/Viewport.jsx';
 import ObjectList from './components/ObjectList.jsx';
 import WorldTools from './components/WorldTools.jsx';
 import Inspector from './components/Inspector.jsx';
 import ScriptEditor from './components/ScriptEditor.jsx';
 import SystemsTab from './components/SystemsTab.jsx';
-import Timeline from './components/Timeline.jsx';
+import Settings from './components/Settings.jsx';
+import SceneBrowser, { SceneSwitcher } from './components/SceneBrowser.jsx';
 import ConsolePanel from './components/Console.jsx';
 import { usePlayMode } from './components/PlayMode.jsx';
-import KozLogo from './components/KozLogo.jsx';
-import Modal from './components/Modal.jsx';
+import { NameDialog } from './components/LibraryControls.jsx';
+import ProjectHub from './components/ProjectHub.jsx';
 import Icon from './components/Icon.jsx';
-import { ensureProjectShape, normalizeCellTypeId, getBrushValue } from './state/projectModel.js';
-import { buildExportHtml } from './lib/exportHtml.js';
+import {
+  buildDisplayStageLayout,
+  ensureProjectShape,
+  applyProjectPatch,
+  normalizeCellTypeId,
+  clearPrefabOverridePath,
+  createPrefabFromObject,
+  createPrefabInstance,
+  createPrefabVariantFromObject,
+  getProjectDisplaySettings,
+  getProjectResolution,
+  materializePrefabObject,
+} from './state/projectModel.js';
+import ExportDialog from './components/ExportDialog.jsx';
+import {
+  getBrowserProjectCapabilities,
+  getBrowserProjectsRootLabel,
+  importBrowserProjectFromFile,
+  listBrowserProjects,
+  loadBrowserProject,
+  saveBrowserProject,
+  saveBrowserProjectAs,
+} from './lib/browserProjects.js';
 import template2dPlatformer from '../../../projects/template-2d-platformer/project.json';
+import template2dAdventurePlatformer from '../../../projects/template-2d-adventure-platformer/project.json';
 import template2dClicker from '../../../projects/template-2d-clicker/project.json';
 import template3dFpsShell from '../../../projects/template-3d-fps-shell/project.json';
 import './editor.css';
+import './library.css';
+import './settings.css';
 
 // ---- Project helpers ----
-const PROJECT_TEMPLATES = [
-  {
-    id: 'blank',
-    label: 'Blank Project',
-    badge: 'Core',
-    description: 'Single empty scene with the default editor setup.',
-    note: 'Use this to build a test case from scratch.',
-  },
-  {
-    id: 'platformer',
-    label: '2D Platformer',
-    badge: '2D',
-    description: 'Main menu plus a playable side-view test level.',
-    note: 'Movement, HUD, and a second scene are already wired in.',
-  },
-  {
-    id: 'clicker',
-    label: '2D Clicker',
-    badge: '2D',
-    description: 'Main menu plus a mouse-driven target arena.',
-    note: 'Good for testing UI, scripts, and pointer input together.',
-  },
-  {
-    id: 'fps-shell',
-    label: '3D FPS Template',
-    badge: '3D',
-    description: '2D main menu plus a WebGL first-person prototype lab.',
-    note: 'This template is the mixed 2D/3D export test case.',
-  },
-];
-
 const PROJECT_TEMPLATE_SOURCES = {
   platformer: template2dPlatformer,
+  'adventure-platformer': template2dAdventurePlatformer,
   clicker: template2dClicker,
   'fps-shell': template3dFpsShell,
 };
+
+function createSceneCameraObject(world, options = {}) {
+  const cols = Number.isFinite(world && world.cols) ? world.cols : 30;
+  const rows = Number.isFinite(world && world.rows) ? world.rows : 20;
+  const offsetX = Number.isFinite(world && world.offsetX) ? world.offsetX : 0;
+  const offsetY = Number.isFinite(world && world.offsetY) ? world.offsetY : 0;
+  const centerX = Math.round((offsetX * 24) + (cols * 12));
+  const centerY = Math.round((offsetY * 24) + (rows * 12));
+  const id = options.id || 'obj_main_camera';
+  return {
+    id,
+    name: options.name || 'Main Camera',
+    type: 'camera',
+    parentId: null,
+    x: centerX,
+    y: centerY,
+    components: {
+      Transform: { x: centerX, y: centerY, rotation: 0, scaleX: 1, scaleY: 1 },
+      Camera: {
+        enabled: true,
+        targetObjectId: options.targetObjectId || null,
+        speed: 8,
+        offsetX: 0,
+        offsetY: 0,
+        deadZoneWidth: 180,
+        deadZoneHeight: 120,
+        lookAheadX: 0,
+        lookAheadY: 0,
+        visibleMargin: 40,
+        followX: true,
+        followY: true,
+        clampToWorld: true,
+        maxSpeed: 2000,
+      },
+      Render: { layerId: 'obj-main', visible: false, zIndex: 0 },
+      ScriptBindings: [],
+    },
+  };
+}
+
+function setStarterWorldCell(world, cellX, cellY, value) {
+  if (!world || !Array.isArray(world.grid)) return;
+  const offsetX = Number.isFinite(world.offsetX) ? world.offsetX : 0;
+  const offsetY = Number.isFinite(world.offsetY) ? world.offsetY : 0;
+  const lx = cellX - offsetX;
+  const ly = cellY - offsetY;
+  if (ly < 0 || lx < 0 || ly >= world.grid.length) return;
+  if (!Array.isArray(world.grid[ly]) || lx >= world.grid[ly].length) return;
+  world.grid[ly][lx] = value;
+}
+
+function createBlankStarterWorld(world) {
+  const next = JSON.parse(JSON.stringify(world || {}));
+  const cols = Number.isFinite(next.cols) ? next.cols : 30;
+  const rows = Number.isFinite(next.rows) ? next.rows : 20;
+  const offsetX = Number.isFinite(next.offsetX) ? next.offsetX : 0;
+  const offsetY = Number.isFinite(next.offsetY) ? next.offsetY : 0;
+  const centerCellX = offsetX + Math.floor(cols / 2);
+  const floorLocalY = Math.min(rows - 1, Math.max(1, rows - 4));
+  const floorCellY = offsetY + floorLocalY;
+
+  for (let cellX = centerCellX - 6; cellX <= centerCellX + 6; cellX += 1) {
+    setStarterWorldCell(next, cellX, floorCellY, 'solid');
+  }
+  for (let cellX = centerCellX - 10; cellX <= centerCellX - 6; cellX += 1) {
+    setStarterWorldCell(next, cellX, floorCellY - 3, 'solid');
+  }
+  for (let cellX = centerCellX + 5; cellX <= centerCellX + 9; cellX += 1) {
+    setStarterWorldCell(next, cellX, floorCellY - 5, 'solid');
+  }
+
+  return next;
+}
+
+function createBlankStarterPlayer(world) {
+  const cols = Number.isFinite(world && world.cols) ? world.cols : 30;
+  const rows = Number.isFinite(world && world.rows) ? world.rows : 20;
+  const offsetX = Number.isFinite(world && world.offsetX) ? world.offsetX : 0;
+  const offsetY = Number.isFinite(world && world.offsetY) ? world.offsetY : 0;
+  const centerCellX = offsetX + Math.floor(cols / 2);
+  const floorLocalY = Math.min(rows - 1, Math.max(1, rows - 4));
+  const floorCellY = offsetY + floorLocalY;
+  const player = createGameObject('Player', (centerCellX * 24) - 14, (floorCellY * 24) - 36, {
+    type: 'player',
+    color: '#f59e0b',
+  });
+  if (player.components && player.components.Sprite) {
+    player.components.Sprite.width = 28;
+    player.components.Sprite.height = 36;
+  }
+  if (player.components && player.components.Collider) {
+    player.components.Collider.width = 28;
+    player.components.Collider.height = 36;
+  }
+  return player;
+}
 
 function createDefaultProject(opts = {}) {
   const cols = opts.cols || 30;
@@ -69,11 +160,12 @@ function createDefaultProject(opts = {}) {
     for (let x = 0; x < cols; x++) row.push(dc);
     grid.push(row);
   }
+  const starterWorld = createBlankStarterWorld({ cols, rows, offsetX, offsetY, defaultCell: dc, grid, elements: [], meta: {} });
   return ensureProjectShape({
     schemaVersion: 1,
     meta: { name: opts.name || 'Untitled Project', version: '1.0.0', resolution: { width: 960, height: 540 }, engineVersion: '0.1.0' },
-    world: { cols, rows, offsetX, offsetY, defaultCell: dc, grid, elements: [], meta: {} },
-    objects: [],
+    world: starterWorld,
+    objects: [createSceneCameraObject(starterWorld), createBlankStarterPlayer(starterWorld)],
     animations: [],
     scripts: [],
     assets: [],
@@ -283,153 +375,149 @@ function createGameObject(name, x, y, opts = {}) {
   return next;
 }
 
-function instantiateFromPrefab(prefab, projectView, x, y) {
-  const sourceById = (projectView && projectView.objects || []).find((o) => o.id === prefab.sourceObjectId) || null;
-  const source = prefab && prefab.object ? prefab.object : sourceById;
-  if (!source) return createGameObject(prefab && prefab.name ? prefab.name : 'Object', x, y);
-
-  const obj = JSON.parse(JSON.stringify(source));
-  obj.id = genId('obj');
-  obj.name = (prefab && prefab.name) || obj.name || 'Object';
-  obj.prefabId = prefab.id;
-  obj.parentId = null;
-  obj.x = x;
-  obj.y = y;
-  obj.components = obj.components || {};
-  const t = obj.components.Transform || {};
-  obj.components.Transform = {
-    ...t,
+function instantiateFromPrefab(prefab, _projectView, x, y) {
+  return createPrefabInstance(prefab, {
+    id: genId('obj'),
     x,
     y,
-    rotation: Number.isFinite(t.rotation) ? t.rotation : 0,
-    scaleX: Number.isFinite(t.scaleX) ? t.scaleX : 1,
-    scaleY: Number.isFinite(t.scaleY) ? t.scaleY : 1,
-  };
-
-  if (obj.type === 'camera' || obj.components.Camera) {
-    obj.type = 'camera';
-    obj.components.Camera = {
-      enabled: (obj.components.Camera && obj.components.Camera.enabled) !== false,
-      targetObjectId: (obj.components.Camera && obj.components.Camera.targetObjectId) || null,
-      speed: (obj.components.Camera && Number.isFinite(obj.components.Camera.speed)) ? obj.components.Camera.speed : 8,
-      offsetX: (obj.components.Camera && Number.isFinite(obj.components.Camera.offsetX)) ? obj.components.Camera.offsetX : 0,
-      offsetY: (obj.components.Camera && Number.isFinite(obj.components.Camera.offsetY)) ? obj.components.Camera.offsetY : 0,
-      deadZoneWidth: (obj.components.Camera && Number.isFinite(obj.components.Camera.deadZoneWidth)) ? obj.components.Camera.deadZoneWidth : 180,
-      deadZoneHeight: (obj.components.Camera && Number.isFinite(obj.components.Camera.deadZoneHeight)) ? obj.components.Camera.deadZoneHeight : 120,
-      lookAheadX: (obj.components.Camera && Number.isFinite(obj.components.Camera.lookAheadX)) ? obj.components.Camera.lookAheadX : 0,
-      lookAheadY: (obj.components.Camera && Number.isFinite(obj.components.Camera.lookAheadY)) ? obj.components.Camera.lookAheadY : 0,
-      visibleMargin: (obj.components.Camera && Number.isFinite(obj.components.Camera.visibleMargin)) ? obj.components.Camera.visibleMargin : 40,
-      followX: (obj.components.Camera && obj.components.Camera.followX) !== false,
-      followY: (obj.components.Camera && obj.components.Camera.followY) !== false,
-      clampToWorld: (obj.components.Camera && obj.components.Camera.clampToWorld) !== false,
-      maxSpeed: (obj.components.Camera && Number.isFinite(obj.components.Camera.maxSpeed)) ? obj.components.Camera.maxSpeed : 2000,
-    };
-    obj.components.Render = {
-      layerId: (obj.components.Render && obj.components.Render.layerId) || 'obj-main',
-      visible: false,
-      zIndex: (obj.components.Render && Number.isFinite(obj.components.Render.zIndex)) ? obj.components.Render.zIndex : 0,
-    };
-    delete obj.components.Sprite;
-    delete obj.components.Collider;
-    delete obj.components.Collision;
-    delete obj.components.RigidBody;
-    delete obj.components.Animator;
-  }
-
-  return obj;
-}
-
-function stripAssetsForExport(project) {
-  const next = JSON.parse(JSON.stringify(project));
-  next.assets = [];
-  const clearObjectAssets = (obj) => {
-    if (!obj || !obj.components || !obj.components.Sprite) return;
-    obj.components.Sprite.assetId = null;
-    obj.components.Sprite.frameAssetIds = [];
-  };
-  (next.objects || []).forEach(clearObjectAssets);
-  (next.scenes || []).forEach((scene) => (scene.objects || []).forEach(clearObjectAssets));
-  (next.cellTypes || []).forEach((type) => { if (type) type.imageAssetId = null; });
-  return next;
-}
-
-function stripScriptsForExport(project) {
-  const next = JSON.parse(JSON.stringify(project));
-  next.scripts = [];
-  const clearObjectScripts = (obj) => {
-    if (!obj || !obj.components) return;
-    delete obj.components.ScriptBinding;
-    obj.components.ScriptBindings = [];
-  };
-  (next.objects || []).forEach(clearObjectScripts);
-  (next.scenes || []).forEach((scene) => (scene.objects || []).forEach(clearObjectScripts));
-  return next;
+    parentId: null,
+    editorFolder: 'Root',
+  });
 }
 
 function resolveActiveScene(project) {
+  return resolveScene(project, project && project.activeSceneId);
+}
+
+function resolveScene(project, sceneId) {
   if (!project || !Array.isArray(project.scenes) || project.scenes.length === 0) return null;
+  if (sceneId) {
+    const explicit = project.scenes.find((scene) => scene.id === sceneId);
+    if (explicit) return explicit;
+  }
   return project.scenes.find((scene) => scene.id === project.activeSceneId) || project.scenes[0];
 }
 
-function withActiveSceneView(project) {
+function withSceneView(project, sceneId) {
   if (!project) return project;
-  const active = resolveActiveScene(project);
-  if (!active) return project;
+  const scene = resolveScene(project, sceneId);
+  if (!scene) return project;
   return {
     ...project,
-    world: active.world || project.world,
-    objects: active.objects || project.objects || [],
+    world: scene.world || project.world,
+    objects: scene.objects || project.objects || [],
+  };
+}
+
+function isMenuScene(scene) {
+  const id = String((scene && scene.id) || '').toLowerCase();
+  const name = String((scene && scene.name) || '').toLowerCase();
+  return id.includes('menu') || name.includes('menu');
+}
+
+function guessInitialEditorSceneId(project) {
+  const scenes = Array.isArray(project && project.scenes) ? project.scenes : [];
+  if (scenes.length === 0) return (project && project.activeSceneId) || null;
+  const active = resolveActiveScene(project) || scenes[0];
+  if (active && !isMenuScene(active)) return active.id;
+
+  const populatedScene = scenes.find((scene) => !isMenuScene(scene) && Array.isArray(scene.objects) && scene.objects.length > 0);
+  if (populatedScene) return populatedScene.id;
+
+  const nonMenuScene = scenes.find((scene) => !isMenuScene(scene));
+  if (nonMenuScene) return nonMenuScene.id;
+
+  return active ? active.id : scenes[0].id;
+}
+
+function createFramedCamera(projectLike, previousCamera = {}) {
+  if (!projectLike || !projectLike.world) return previousCamera;
+  const world = projectLike.world;
+  const ox = Number.isFinite(world.offsetX) ? world.offsetX : 0;
+  const oy = Number.isFinite(world.offsetY) ? world.offsetY : 0;
+  const cols = Number.isFinite(world.cols) ? world.cols : ((world.grid && world.grid[0] && world.grid[0].length) || 1);
+  const rows = Number.isFinite(world.rows) ? world.rows : ((world.grid && world.grid.length) || 1);
+  const minX = ox * 24;
+  const minY = oy * 24;
+  const maxX = (ox + cols) * 24;
+  const maxY = (oy + rows) * 24;
+  let sceneMinX = minX;
+  let sceneMinY = minY;
+  let sceneMaxX = maxX;
+  let sceneMaxY = maxY;
+
+  for (const obj of (projectLike.objects || [])) {
+    const t = (obj.components && obj.components.Transform) || {};
+    const s = (obj.components && obj.components.Sprite) || {};
+    const x = Number.isFinite(t.x) ? t.x : (Number.isFinite(obj.x) ? obj.x : 0);
+    const y = Number.isFinite(t.y) ? t.y : (Number.isFinite(obj.y) ? obj.y : 0);
+    const w = Number.isFinite(s.width) ? s.width : 32;
+    const h = Number.isFinite(s.height) ? s.height : 32;
+    sceneMinX = Math.min(sceneMinX, x);
+    sceneMinY = Math.min(sceneMinY, y);
+    sceneMaxX = Math.max(sceneMaxX, x + w);
+    sceneMaxY = Math.max(sceneMaxY, y + h);
+  }
+
+  return {
+    ...previousCamera,
+    x: sceneMinX - 48,
+    y: sceneMinY - 48,
+    zoom: Number.isFinite(previousCamera.zoom) ? previousCamera.zoom : 1,
+    frame: { x: sceneMinX, y: sceneMinY, width: sceneMaxX - sceneMinX, height: sceneMaxY - sceneMinY },
   };
 }
 
 const MAX_UNDO = 100;
+const DEFAULT_EDITOR_CAMERA = { x: -240, y: -140, zoom: 1 };
 
-function formatProjectTimestamp(ts) {
-  const value = Number(ts);
-  if (!Number.isFinite(value) || value <= 0) return 'Unknown';
-  const date = new Date(value);
-  const now = Date.now();
-  const diffMs = Math.max(0, now - value);
-  const dayMs = 24 * 60 * 60 * 1000;
-  if (diffMs < dayMs) return `Today, ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  if (diffMs < dayMs * 2) return `Yesterday, ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  return date.toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric' });
+function getRendererApi() {
+  return typeof window !== 'undefined' && window.api ? window.api : null;
+}
+
+function normalizeProjectFile(fileInfo = {}) {
+  return {
+    projectPath: fileInfo.projectPath || null,
+    folderPath: fileInfo.folderPath || null,
+    name: fileInfo.name || null,
+    browserProjectId: fileInfo.browserProjectId || null,
+    storageKind: fileInfo.storageKind || null,
+    fileHandle: fileInfo.fileHandle || null,
+    fileName: fileInfo.fileName || null,
+  };
+}
+
+function rematerializePrefabInstance(prefab, objectLike, patch = {}) {
+  const nextObject = objectLike && typeof objectLike === 'object'
+    ? { ...objectLike, ...patch }
+    : null;
+  if (!nextObject || !prefab || nextObject.id === prefab.sourceObjectId) return nextObject;
+  return materializePrefabObject(prefab, nextObject);
+}
+
+function isContainedFullscreenElement(container, fullscreenElement) {
+  return !!(container && fullscreenElement && (fullscreenElement === container || container.contains(fullscreenElement)));
 }
 
 function App() {
   // All hooks must be called unconditionally and in the same order
   const [project, setProject] = useState(null);
   const [showProjectSelector, setShowProjectSelector] = useState(true);
-  const [projectFile, setProjectFile] = useState({ projectPath: null, folderPath: null, name: null });
+  const [projectFile, setProjectFile] = useState(() => normalizeProjectFile());
   const [availableProjects, setAvailableProjects] = useState([]);
   const [projectsRoot, setProjectsRoot] = useState(null);
-  const [newProjectName, setNewProjectName] = useState('Untitled Project');
-  const [newProjectTemplate, setNewProjectTemplate] = useState('blank');
-  const [projectSearch, setProjectSearch] = useState('');
   const [editorState, setEditorState] = useState({
-    mode: 'EDIT', activeTool: 'brush', brushValue: 'solid', gizmoMode: 'move',
-    selectedObjectId: null, selectedObjectIds: [], selectedScriptId: null, camera: { x: -240, y: -140, zoom: 1 }, gridVisible: true,
+    mode: 'EDIT', activeTool: 'select', brushValue: 'solid', gizmoMode: 'move',
+    selectedObjectId: null, selectedObjectIds: [], selectedScriptId: null, sceneId: null, camera: DEFAULT_EDITOR_CAMERA, gridVisible: true,
   });
-  const [bottomTab, setBottomTab] = useState('timeline');
-  const [bottomHeight, setBottomHeight] = useState(240);
-  const [leftWidth, setLeftWidth] = useState(220);
-  const [rightWidth, setRightWidth] = useState(260);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [bottomHeight, setBottomHeight] = useState(192);
+  const [leftWidth, setLeftWidth] = useState(232);
+  const [rightWidth, setRightWidth] = useState(282);
   const [logs, setLogs] = useState([]);
+  const [variantDialog, setVariantDialog] = useState(null);
   const [showExportModal, setShowExportModal] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState([]);
-  const [exportConfig, setExportConfig] = useState({
-    target: 'html-zip',
-    fileName: '',
-    includeAssets: true,
-    includeScripts: true,
-    minify: true,
-    pwaOfflineCache: true,
-    electronSingleFile: false,
-    tarGzip: true,
-    desktopPlatform: 'auto',
-    desktopFormat: 'portable',
-  });
+  const pendingScripts = useRef(new Map());
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
   const showToast = useCallback((message, duration = 2000) => {
@@ -440,50 +528,55 @@ function App() {
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
   const [mainTab, setMainTab] = useState('world');
-  const inferredPlatform = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform)
-    ? 'mac'
-    : typeof navigator !== 'undefined' && /win/i.test(navigator.platform)
-      ? 'win'
-      : 'linux';
-  const effectiveDesktopPlatform = exportConfig.desktopPlatform === 'auto' ? inferredPlatform : exportConfig.desktopPlatform;
-  const desktopFormats = effectiveDesktopPlatform === 'win'
-    ? ['portable', 'nsis', 'zip']
-    : effectiveDesktopPlatform === 'mac'
-      ? ['dmg', 'zip']
-      : ['AppImage', 'deb', 'zip'];
-  const projectView = withActiveSceneView(project);
-  const selectedProjectTemplate = useMemo(() => {
-    return PROJECT_TEMPLATES.find((template) => template.id === newProjectTemplate) || PROJECT_TEMPLATES[0];
-  }, [newProjectTemplate]);
-  const sortedProjects = useMemo(() => {
-    return [...(availableProjects || [])].sort((a, b) => {
-      const tA = Number(a && a.updatedAt) || 0;
-      const tB = Number(b && b.updatedAt) || 0;
-      return tB - tA;
-    });
-  }, [availableProjects]);
-  const filteredProjects = useMemo(() => {
-    const q = String(projectSearch || '').trim().toLowerCase();
-    if (!q) return sortedProjects;
-    return sortedProjects.filter((item) => {
-      const name = String(item && item.name || '').toLowerCase();
-      const folder = String(item && item.folderPath || '').toLowerCase();
-      return name.includes(q) || folder.includes(q);
-    });
-  }, [sortedProjects, projectSearch]);
-
-  // ...existing callbacks and logic...
+  const projectView = withSceneView(project, editorState.sceneId);
+  const playViewportRef = useRef(null);
+  const playShellRef = useRef(null);
+  const [playHostSize, setPlayHostSize] = useState({ width: 0, height: 0 });
+  const [isPlayFullscreen, setIsPlayFullscreen] = useState(false);
+  const browserProjectCapabilities = useMemo(() => getBrowserProjectCapabilities(), []);
+  const rendererApi = getRendererApi();
+  const isElectronProjectMode = !!(rendererApi && typeof rendererApi.listProjects === 'function');
+  const loadFromFileLabel = isElectronProjectMode || browserProjectCapabilities.canOpenFilePicker
+    ? 'Open project file' : 'Import project file';
+  const projectSaveHint = isElectronProjectMode
+    ? 'Projects save directly to disk.'
+    : browserProjectCapabilities.hasLocalStorage
+      ? 'Projects stay in this browser. Use Save As for a file copy.'
+      : 'Browser storage is unavailable. Save projects to a file.';
+  const playResolution = useMemo(() => getProjectResolution(projectView), [projectView]);
+  const playDisplay = useMemo(() => getProjectDisplaySettings(projectView), [projectView]);
+  const playStageLayout = useMemo(() => (
+    buildDisplayStageLayout(
+      playHostSize.width,
+      playHostSize.height,
+      playResolution,
+      playDisplay,
+    )
+  ), [playHostSize, playResolution, playDisplay]);
 
   const updateEditor = useCallback((patch) => {
     setEditorState(prev => ({ ...prev, ...patch }));
   }, []);
 
+  useEffect(() => {
+    const types = project?.cellTypes;
+    if (!types?.length || types.some(type => type.id === editorState.brushValue)) return;
+    updateEditor({ brushValue: (types.find(type => type.id !== 'empty') || types[0]).id });
+  }, [editorState.brushValue, project?.cellTypes, updateEditor]);
+
   const refreshProjects = useCallback(() => {
-    const api = window.api;
-    if (!api || typeof api.listProjects !== 'function') return;
-    api.listProjects().then((result) => {
+    const api = getRendererApi();
+    if (api && typeof api.listProjects === 'function') {
+      api.listProjects().then((result) => {
+        if (!result || !result.ok) return;
+        setProjectsRoot(result.root || null);
+        setAvailableProjects(Array.isArray(result.projects) ? result.projects : []);
+      });
+      return;
+    }
+    listBrowserProjects().then((result) => {
       if (!result || !result.ok) return;
-      setProjectsRoot(result.root || null);
+      setProjectsRoot(result.root || getBrowserProjectsRootLabel());
       setAvailableProjects(Array.isArray(result.projects) ? result.projects : []);
     });
   }, []);
@@ -496,45 +589,51 @@ function App() {
       world: base.world,
       objects: base.objects || [],
     }];
-    const active = resolveActiveScene(base) || scenes[0];
-    const activeId = active.id;
+    const active = resolveScene(base, editorState.sceneId) || scenes[0];
+    const sceneId = active.id;
+    const bootSceneId = base.activeSceneId || sceneId;
     const world = JSON.parse(JSON.stringify(active.world || base.world));
     const objects = JSON.parse(JSON.stringify(active.objects || base.objects || []));
     const nextState = mutateFn({ world, objects }) || { world, objects };
     const nextScenes = scenes.map((scene) => (
-      scene.id === activeId ? { ...scene, world: nextState.world, objects: nextState.objects } : scene
+      scene.id === sceneId ? { ...scene, world: nextState.world, objects: nextState.objects } : scene
     ));
     return ensureProjectShape({
       ...base,
       scenes: nextScenes,
-      activeSceneId: activeId,
-      world: nextState.world,
-      objects: nextState.objects,
+      activeSceneId: bootSceneId,
+      world: sceneId === bootSceneId ? nextState.world : base.world,
+      objects: sceneId === bootSceneId ? nextState.objects : base.objects,
     });
-  }, []);
+  }, [editorState.sceneId]);
 
   // ---- Undo/redo ----
   const pushUndo = useCallback((prevProject) => {
-    undoStackRef.current.push(JSON.stringify(prevProject));
+    const snapshot = JSON.stringify(prevProject);
+    if (undoStackRef.current.at(-1) === snapshot) return;
+    undoStackRef.current.push(snapshot);
     if (undoStackRef.current.length > MAX_UNDO) undoStackRef.current.shift();
     redoStackRef.current = [];
   }, []);
 
   const handleUndo = useCallback(() => {
-    if (undoStackRef.current.length === 0) return;
-    setProject(prev => {
-      redoStackRef.current.push(JSON.stringify(prev));
-      return JSON.parse(undoStackRef.current.pop());
-    });
-  }, []);
+    if (!undoStackRef.current.length) return;
+    redoStackRef.current.push(JSON.stringify(project));
+    setProject(JSON.parse(undoStackRef.current.pop()));
+  }, [project]);
 
   const handleRedo = useCallback(() => {
-    if (redoStackRef.current.length === 0) return;
+    if (!redoStackRef.current.length) return;
+    undoStackRef.current.push(JSON.stringify(project));
+    setProject(JSON.parse(redoStackRef.current.pop()));
+  }, [project]);
+
+  const handlePatchProject = useCallback((patch) => {
     setProject(prev => {
-      undoStackRef.current.push(JSON.stringify(prev));
-      return JSON.parse(redoStackRef.current.pop());
+      pushUndo(prev);
+      return applyProjectPatch(prev, typeof patch === 'function' ? patch(prev) : patch, { sceneId: editorState.sceneId });
     });
-  }, []);
+  }, [editorState.sceneId, pushUndo]);
 
   // ---- Console ----
   const addLog = useCallback((log) => {
@@ -552,10 +651,96 @@ function App() {
     execute,
   } = usePlayMode(projectView, addLog);
 
+  const handleTogglePlayFullscreen = useCallback(() => {
+    if (playDisplay.allowFullscreen === false) return;
+    const shell = playShellRef.current;
+    if (!shell || typeof document === 'undefined') return;
+    const fullscreenElement = document.fullscreenElement;
+    if (isContainedFullscreenElement(shell, fullscreenElement)) {
+      if (typeof document.exitFullscreen === 'function') {
+        document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    if (typeof shell.requestFullscreen === 'function') {
+      shell.requestFullscreen().catch(() => {
+        showToast('Fullscreen is unavailable in this browser.');
+      });
+    }
+  }, [playDisplay.allowFullscreen, showToast]);
+
   const handlePlayToggle = useCallback(() => {
     if (isPlaying) { stopPlay(); updateEditor({ mode: 'EDIT' }); }
-    else { startPlay(); updateEditor({ mode: 'PLAY' }); setMainTab('world'); setBottomTab('console'); }
+    else { startPlay(); updateEditor({ mode: 'PLAY' }); setMainTab('world'); }
   }, [isPlaying, startPlay, stopPlay, updateEditor]);
+
+  const syncPlayHostSize = useCallback(() => {
+    const shell = playShellRef.current;
+    const viewport = playViewportRef.current;
+    const width = (shell && shell.clientWidth) || (viewport && viewport.clientWidth) || 0;
+    const height = (shell && shell.clientHeight) || (viewport && viewport.clientHeight) || 0;
+    setPlayHostSize((prev) => (
+      prev.width === width && prev.height === height
+        ? prev
+        : { width, height }
+    ));
+  }, []);
+
+  useEffect(() => {
+    syncPlayHostSize();
+    const viewport = playViewportRef.current;
+    const shell = playShellRef.current;
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(syncPlayHostSize);
+      if (viewport) observer.observe(viewport);
+      if (shell) observer.observe(shell);
+      const rafId = window.requestAnimationFrame(syncPlayHostSize);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        observer.disconnect();
+      };
+    }
+    window.addEventListener('resize', syncPlayHostSize);
+    const rafId = window.requestAnimationFrame(syncPlayHostSize);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', syncPlayHostSize);
+    };
+  }, [isPlaying, isPlayFullscreen, syncPlayHostSize]);
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      if (typeof document === 'undefined') return;
+      setIsPlayFullscreen(isContainedFullscreenElement(playShellRef.current, document.fullscreenElement));
+      syncPlayHostSize();
+    }
+    handleFullscreenChange();
+    if (typeof document === 'undefined') return undefined;
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  }, [syncPlayHostSize]);
+
+  useEffect(() => {
+    if (isPlaying) {
+      const rafId = window.requestAnimationFrame(syncPlayHostSize);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    return undefined;
+  }, [isPlaying, mainTab, syncPlayHostSize]);
+
+  useEffect(() => {
+    if (isPlaying || typeof document === 'undefined') return;
+    if (!isContainedFullscreenElement(playShellRef.current, document.fullscreenElement)) return;
+    if (typeof document.exitFullscreen === 'function') {
+      document.exitFullscreen().catch(() => {});
+    }
+  }, [isPlaying]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return undefined;
+    window.visualViewport.addEventListener('resize', syncPlayHostSize);
+    return () => window.visualViewport.removeEventListener('resize', syncPlayHostSize);
+  }, [syncPlayHostSize]);
 
   // ---- World editing ----
   const handleCellPaint = useCallback((cx, cy, value) => {
@@ -632,8 +817,8 @@ function App() {
   // ---- Object management ----
   const handleAddObject = useCallback((template) => {
     const cam = editorState.camera;
-    const x = Math.floor(cam.x + 100);
-    const y = Math.floor(cam.y + 100);
+    const x = Math.floor(cam.x + (playViewportRef.current?.clientWidth || 200) / (2 * cam.zoom) - 16);
+    const y = Math.floor(cam.y + (playViewportRef.current?.clientHeight || 200) / (2 * cam.zoom) - 16);
     let obj;
 
     if (template && template.kind === 'prefab' && template.prefab) {
@@ -658,7 +843,7 @@ function App() {
       pushUndo(prev);
       return mutateActiveScene(prev, ({ world, objects }) => ({ world, objects: [...objects, obj] }));
     });
-    updateEditor({ selectedObjectId: obj.id, selectedObjectIds: [obj.id] });
+    updateEditor({ selectedObjectId: obj.id, selectedObjectIds: [obj.id], activeTool: 'select' });
   }, [editorState.camera, updateEditor, pushUndo, projectView, mutateActiveScene]);
 
   const handleAddCameraObject = useCallback(() => {
@@ -909,8 +1094,8 @@ function App() {
   const handleMoveWorld = useCallback((dx, dy) => {
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     setProject((prev) => mutateActiveScene(prev, ({ world, objects }) => {
-      const cellDx = Math.round(dx / 24);
-      const cellDy = Math.round(dy / 24);
+      const cellDx = Math.trunc(dx / 24);
+      const cellDy = Math.trunc(dy / 24);
       if (cellDx === 0 && cellDy === 0) return { world, objects };
       const nextObjects = objects.map((obj) => {
         const t = (obj.components && obj.components.Transform) || {};
@@ -934,36 +1119,144 @@ function App() {
     }));
   }, [mutateActiveScene]);
 
-  const handleCreatePrefabFromObject = useCallback((objId) => {
-    const source = (projectView && projectView.objects || []).find((o) => o.id === objId);
-    if (!source) return;
-    // Don't create duplicate if already linked to a prefab
-    if (source.prefabId) return;
-    const prefabId = `prefab_${Date.now().toString(36)}`;
-    const nextPrefab = {
-      id: prefabId,
-      name: `${source.name || source.type || 'Object'} Prefab`,
-      sourceObjectId: source.id,
-      object: JSON.parse(JSON.stringify(source)),
-    };
-    setProject((prev) => {
-      const updated = mutateActiveScene(prev, ({ world, objects }) => ({
-        world,
-        objects: objects.map((o) => o.id === objId ? { ...o, prefabId } : o),
-      }));
-      return { ...updated, prefabs: [...((updated.prefabs) || []), nextPrefab] };
+  function handleCreatePrefabFromObject(objId) {
+    const source = projectView.objects.find(o => o.id === objId);
+    if (!source || source.prefabId) return;
+    const prefab = createPrefabFromObject(source, { id: genId('prefab') });
+    // Normalize the prefab and the source link together, so the link resolves
+    // immediately and the entire operation can be undone in one step.
+    handlePatchProject({
+      prefabs: [...project.prefabs, prefab],
+      objects: projectView.objects.map(o => o.id === objId ? {
+        ...o, prefabId: prefab.id, prefabRevision: prefab.revision, variantId: null, prefabOverrides: {},
+      } : o),
     });
-  }, [projectView, mutateActiveScene]);
+    return prefab.id;
+  }
 
   const handleUnlinkPrefab = useCallback((objId) => {
     setProject((prev) => mutateActiveScene(prev, ({ world, objects }) => ({
       world,
-      objects: objects.map((o) => o.id === objId ? { ...o, prefabId: undefined } : o),
+      objects: objects.map((o) => {
+        if (o.id !== objId) return o;
+        const next = { ...o };
+        delete next.prefabId;
+        delete next.prefabRevision;
+        delete next.variantId;
+        delete next.prefabOverrides;
+        return next;
+      }),
     })));
   }, [mutateActiveScene]);
 
+  const handleSelectPrefabVariant = useCallback((objId, variantId) => {
+    setProject((prev) => {
+      const base = ensureProjectShape(prev);
+      return mutateActiveScene(base, ({ world, objects }) => ({
+        world,
+        objects: objects.map((o) => {
+          if (o.id !== objId || !o.prefabId) return o;
+          const prefab = (base.prefabs || []).find((entry) => entry && entry.id === o.prefabId);
+          if (!prefab || o.id === prefab.sourceObjectId) return o;
+          return rematerializePrefabInstance(prefab, o, {
+            variantId: variantId || null,
+          }) || o;
+        }),
+      }));
+    });
+  }, [mutateActiveScene]);
+
+  const handleResetPrefabOverrides = useCallback((objId) => {
+    setProject((prev) => {
+      const base = ensureProjectShape(prev);
+      return mutateActiveScene(base, ({ world, objects }) => ({
+        world,
+        objects: objects.map((o) => {
+          if (o.id !== objId || !o.prefabId) return o;
+          const prefab = (base.prefabs || []).find((entry) => entry && entry.id === o.prefabId);
+          if (!prefab || o.id === prefab.sourceObjectId) return o;
+          return rematerializePrefabInstance(prefab, o, {
+            prefabOverrides: {},
+          }) || o;
+        }),
+      }));
+    });
+  }, [mutateActiveScene]);
+
+  const handleResetPrefabOverridePath = useCallback((objId, path) => {
+    if (!path) return;
+    setProject((prev) => {
+      const base = ensureProjectShape(prev);
+      return mutateActiveScene(base, ({ world, objects }) => ({
+        world,
+        objects: objects.map((o) => {
+          if (o.id !== objId || !o.prefabId) return o;
+          const prefab = (base.prefabs || []).find((entry) => entry && entry.id === o.prefabId);
+          if (!prefab || o.id === prefab.sourceObjectId) return o;
+          const nextOverrides = clearPrefabOverridePath(o.prefabOverrides, path);
+          return rematerializePrefabInstance(prefab, o, {
+            prefabOverrides: nextOverrides,
+          }) || o;
+        }),
+      }));
+    });
+  }, [mutateActiveScene]);
+
+  const handleEditPrefabSource = useCallback((prefabId) => {
+    if (!prefabId || !project) return;
+    const normalized = ensureProjectShape(project);
+    const prefab = (normalized.prefabs || []).find((entry) => entry && entry.id === prefabId);
+    if (!prefab || !prefab.sourceObjectId) {
+      showToast('Prefab source is unavailable.');
+      return;
+    }
+    const sourceScene = (normalized.scenes || []).find((scene) => (
+      scene && Array.isArray(scene.objects) && scene.objects.some((obj) => obj && obj.id === prefab.sourceObjectId)
+    ));
+    const sourceObject = sourceScene && (sourceScene.objects || []).find((obj) => obj && obj.id === prefab.sourceObjectId);
+    if (!sourceScene || !sourceObject) {
+      showToast(`Prefab source object is missing for ${prefab.name || prefab.id}.`);
+      return;
+    }
+    setMainTab('world');
+    setEditorState((prev) => ({
+      ...prev,
+      sceneId: sourceScene.id,
+      selectedObjectId: sourceObject.id,
+      selectedObjectIds: [sourceObject.id],
+      activeTool: 'select',
+      camera: createFramedCamera(withSceneView(normalized, sourceScene.id), prev.camera),
+    }));
+    showToast(`Editing source for ${prefab.name || sourceObject.name || prefab.id}.`);
+  }, [project, showToast]);
+
+  function handleSavePrefabVariantFromObject(objId) {
+    const source = projectView.objects.find(obj => obj.id === objId);
+    const prefab = project.prefabs.find(item => item.id === source?.prefabId);
+    if (!prefab || prefab.sourceObjectId === objId) return;
+    setVariantDialog({
+      title: 'Save variant',
+      initial: (source.name || prefab.name) + ' Variant',
+      onConfirm(name) {
+        const variant = createPrefabVariantFromObject(prefab, source, { name });
+        if (!variant) return;
+        const updated = { ...prefab, variants: [...prefab.variants.filter(v => v.id !== variant.id), variant] };
+        const instance = rematerializePrefabInstance(updated, source, { variantId: variant.id, prefabOverrides: {} });
+        handlePatchProject({
+          prefabs: project.prefabs.map(item => item.id === prefab.id ? updated : item),
+          objects: projectView.objects.map(obj => obj.id === objId ? instance || obj : obj),
+        });
+      },
+    });
+  }
+
   // ---- Scripts ----
+  const handleScriptSaved = useCallback((id, source) => {
+    if (pendingScripts.current.get(id) === source) pendingScripts.current.delete(id);
+  }, []);
+
   const handleUpdateScript = useCallback((id, patch) => {
+    if (typeof patch.source === 'string') pendingScripts.current.set(id, patch.source);
     setProject(prev => ({ ...prev, scripts: prev.scripts.map(s => s.id === id ? { ...s, ...patch } : s) }));
   }, []);
 
@@ -1017,8 +1310,7 @@ function onUpdate(self, engine, dt) {
   // manager.updateAll() is called automatically by play mode
 }
 `,
-      typescript: `// TypeScript support coming soon
-function onInit(self: any, engine: any): void {
+      typescript: `function onInit(self: any, engine: any): void {
   // Called once when game starts
 }
 
@@ -1078,94 +1370,84 @@ def on_update(self, engine, dt):
     setProject(prev => { pushUndo(prev); return { ...prev, scripts: prev.scripts.filter(s => s.id !== id) }; });
   }, [pushUndo]);
 
-  // ---- Animations ----
-  const handleUpdateAnimation = useCallback((id, patch) => {
-    setProject(prev => ({ ...prev, animations: prev.animations.map(a => a.id === id ? { ...a, ...patch } : a) }));
-  }, []);
-
-  const handleAddAnimation = useCallback((name) => {
-    const clip = { id: genId('anim'), name, duration: 2.0, loop: true, tracks: [] };
-    setProject(prev => { pushUndo(prev); return { ...prev, animations: [...prev.animations, clip] }; });
-  }, [pushUndo]);
-
-  const handleDeleteAnimation = useCallback((id) => {
-    setProject(prev => { pushUndo(prev); return { ...prev, animations: prev.animations.filter(a => a.id !== id) }; });
-  }, [pushUndo]);
-
-  const handleAddTrack = useCallback((clipId, objectId, property) => {
-    setProject(prev => ({
-      ...prev,
-      animations: prev.animations.map(a => {
-        if (a.id !== clipId) return a;
-        return { ...a, tracks: [...a.tracks, { targetObjectId: objectId, property, keyframes: [] }] };
-      }),
-    }));
-  }, []);
-
-  const handleAddKeyframe = useCallback((clipId, trackIdx, time, value) => {
-    setProject(prev => ({
-      ...prev,
-      animations: prev.animations.map(a => {
-        if (a.id !== clipId) return a;
-        const tracks = a.tracks.map((t, i) => {
-          if (i !== trackIdx) return t;
-          const kfs = [...t.keyframes, { time: parseFloat(time.toFixed(2)), value, easing: 'linear' }];
-          kfs.sort((a, b) => a.time - b.time);
-          return { ...t, keyframes: kfs };
-        });
-        return { ...a, tracks };
-      }),
-    }));
-  }, []);
-
   // ---- Camera ----
-  const handleUpdateCamera = useCallback((cam) => updateEditor({ camera: cam }), [updateEditor]);
+  const handleUpdateCamera = useCallback((cam) => updateEditor({ camera: { ...cam, frame: null } }), [updateEditor]);
   const handleToggleGrid = useCallback(() => updateEditor({ gridVisible: !editorState.gridVisible }), [updateEditor, editorState.gridVisible]);
   const handleFrameScene = useCallback(() => {
     if (!projectView || !projectView.world) return;
-    const world = projectView.world;
-    const ox = Number.isFinite(world.offsetX) ? world.offsetX : 0;
-    const oy = Number.isFinite(world.offsetY) ? world.offsetY : 0;
-    const cols = Number.isFinite(world.cols) ? world.cols : ((world.grid && world.grid[0] && world.grid[0].length) || 1);
-    const rows = Number.isFinite(world.rows) ? world.rows : ((world.grid && world.grid.length) || 1);
-    const minX = ox * 24;
-    const minY = oy * 24;
-    const maxX = (ox + cols) * 24;
-    const maxY = (oy + rows) * 24;
-    let sceneMinX = minX;
-    let sceneMinY = minY;
-    let sceneMaxX = maxX;
-    let sceneMaxY = maxY;
-    for (const obj of (projectView.objects || [])) {
-      const t = (obj.components && obj.components.Transform) || {};
-      const s = (obj.components && obj.components.Sprite) || {};
-      const x = Number.isFinite(t.x) ? t.x : (Number.isFinite(obj.x) ? obj.x : 0);
-      const y = Number.isFinite(t.y) ? t.y : (Number.isFinite(obj.y) ? obj.y : 0);
-      const w = Number.isFinite(s.width) ? s.width : 32;
-      const h = Number.isFinite(s.height) ? s.height : 32;
-      sceneMinX = Math.min(sceneMinX, x);
-      sceneMinY = Math.min(sceneMinY, y);
-      sceneMaxX = Math.max(sceneMaxX, x + w);
-      sceneMaxY = Math.max(sceneMaxY, y + h);
-    }
-    updateEditor({
-      camera: {
-        ...editorState.camera,
-        x: sceneMinX - 48,
-        y: sceneMinY - 48,
-        zoom: editorState.camera.zoom || 1,
-      },
-    });
+    updateEditor({ camera: createFramedCamera(projectView, editorState.camera) });
   }, [projectView, updateEditor, editorState.camera]);
 
-  useEffect(() => {
-    if (!projectView || !projectView.world) return;
-    const ox = Number.isFinite(projectView.world.offsetX) ? projectView.world.offsetX : 0;
-    const oy = Number.isFinite(projectView.world.offsetY) ? projectView.world.offsetY : 0;
-    if ((ox !== 0 || oy !== 0) && editorState.camera.x === 0 && editorState.camera.y === 0) {
-      handleFrameScene();
+  // Fit to the space actually available after the panels are laid out.
+  // Panning or zooming releases the fit until the next scene or Frame action.
+  useLayoutEffect(() => {
+    const viewport = playViewportRef.current;
+    const frame = editorState.camera.frame;
+    if (!viewport || !frame || isPlaying || mainTab !== 'world' || showProjectSelector) return;
+    function fit() {
+      const width = viewport.clientWidth;
+      const height = viewport.clientHeight;
+      if (!width || !height) return;
+      const zoom = Math.max(.1, Math.min(2, (width - 64) / frame.width, (height - 64) / frame.height));
+      const x = frame.x + (frame.width - width / zoom) / 2;
+      const y = frame.y + (frame.height - height / zoom) / 2;
+      setEditorState(prev => {
+        const c = prev.camera;
+        if (c.frame !== frame || (c.zoom === zoom && c.x === x && c.y === y)) return prev;
+        return { ...prev, camera: { ...c, zoom, x, y } };
+      });
     }
-  }, [projectView, editorState.camera.x, editorState.camera.y, handleFrameScene]);
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [editorState.camera.frame, isPlaying, mainTab, showProjectSelector]);
+
+  useEffect(() => {
+    if (!project) return;
+    if (!editorState.sceneId) {
+      const nextSceneId = guessInitialEditorSceneId(project);
+      setEditorState((prev) => ({
+        ...prev,
+        sceneId: nextSceneId,
+        camera: createFramedCamera(withSceneView(project, nextSceneId), prev.camera),
+      }));
+      return;
+    }
+    const selectedScene = resolveScene(project, editorState.sceneId);
+    if (selectedScene && selectedScene.id === editorState.sceneId) return;
+    const fallbackSceneId = guessInitialEditorSceneId(project);
+    setEditorState((prev) => ({
+      ...prev,
+      sceneId: fallbackSceneId,
+      selectedObjectId: null,
+      selectedObjectIds: [],
+      camera: createFramedCamera(withSceneView(project, fallbackSceneId), prev.camera),
+    }));
+  }, [project, editorState.sceneId]);
+
+  const handleSelectScene = useCallback((sceneId, createdScene) => {
+    const scene = createdScene || resolveScene(project, sceneId);
+    if (!scene || !sceneId) return;
+    setEditorState(prev => ({
+      ...prev, sceneId, selectedObjectId: null, selectedObjectIds: [],
+      camera: createFramedCamera(scene, prev.camera),
+    }));
+  }, [project]);
+
+  function openScene(sceneId, objectId) {
+    handleSelectScene(sceneId);
+    if (objectId) updateEditor({ activeTool: 'select', selectedObjectId: objectId, selectedObjectIds: [objectId] });
+    setMainTab('world');
+  }
+
+  function placeImage(asset) {
+    const { cols, rows, offsetX = 0, offsetY = 0 } = projectView.world;
+    const x = Math.round((offsetX + cols / 2) * 24 - Math.min(128, asset.width || 32) / 2);
+    const y = Math.round((offsetY + rows / 2) * 24 - Math.min(128, asset.height || 32) / 2);
+    handleDropAsset(asset.id, asset.name, x, y);
+    setMainTab('world');
+  }
 
   useEffect(() => {
     refreshProjects();
@@ -1181,12 +1463,24 @@ def on_update(self, engine, dt):
         return;
       }
       const next = ensureProjectShape(data);
+      const nextSceneId = guessInitialEditorSceneId(next);
+      pendingScripts.current.clear();
+      setMainTab('world');
+      setConsoleOpen(false);
       setProject(next);
-      setProjectFile({
-        projectPath: fileInfo.projectPath || null,
-        folderPath: fileInfo.folderPath || null,
+      setEditorState((prev) => ({
+        ...prev,
+        mode: 'EDIT',
+        selectedObjectId: null,
+        selectedObjectIds: [],
+        selectedScriptId: null,
+        sceneId: nextSceneId,
+        camera: createFramedCamera(withSceneView(next, nextSceneId), DEFAULT_EDITOR_CAMERA),
+      }));
+      setProjectFile(normalizeProjectFile({
+        ...fileInfo,
         name: (next.meta && next.meta.name) || fileInfo.name || null,
-      });
+      }));
       setShowProjectSelector(false);
       undoStackRef.current = [];
       redoStackRef.current = [];
@@ -1195,219 +1489,197 @@ def on_update(self, engine, dt):
     }
   }, []);
 
-  const handleSave = useCallback(() => {
+  const handleSave = useCallback(async () => {
     if (!project) return;
     const normalized = ensureProjectShape(project);
     const json = JSON.stringify(normalized, null, 2);
-    const api = window.api;
+    const api = getRendererApi();
     if (api && typeof api.saveProject === 'function') {
-      api.saveProject({
+      const result = await api.saveProject({
         projectPath: projectFile.projectPath,
-        name: normalized.meta && normalized.meta.name ? normalized.meta.name : newProjectName,
+        name: normalized.meta && normalized.meta.name ? normalized.meta.name : 'Untitled Project',
         projectJson: json,
-      }).then((result) => {
-        if (!result || !result.ok) {
-          if (!(result && result.canceled)) alert(`Save failed: ${(result && result.error) || 'Unknown error'}`);
-          return;
-        }
-        setProjectFile({
-          projectPath: result.projectPath || null,
-          folderPath: result.folderPath || null,
-          name: result.name || (normalized.meta && normalized.meta.name) || null,
-        });
-        refreshProjects();
-        showToast('Project saved');
       });
+      if (!result || !result.ok) {
+        if (!(result && result.canceled)) alert(`Save failed: ${(result && result.error) || 'Unknown error'}`);
+        return;
+      }
+      setProjectFile(normalizeProjectFile({
+        ...projectFile,
+        projectPath: result.projectPath || null,
+        folderPath: result.folderPath || null,
+        name: result.name || (normalized.meta && normalized.meta.name) || null,
+        storageKind: 'electron',
+      }));
+      refreshProjects();
+      showToast('Project saved');
       return;
     }
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = (normalized.meta.name || 'project') + '.json'; a.click();
-    URL.revokeObjectURL(url);
-    showToast('Project saved');
-  }, [project, projectFile.projectPath, newProjectName, refreshProjects, showToast]);
+    const result = await saveBrowserProject({
+      projectJson: json,
+      name: normalized.meta && normalized.meta.name ? normalized.meta.name : 'Untitled Project',
+      browserProjectId: projectFile.browserProjectId || projectFile.projectPath,
+      fileHandle: projectFile.fileHandle || null,
+      fileName: projectFile.fileName || null,
+      storageKind: projectFile.storageKind || null,
+      folderPath: projectFile.folderPath || null,
+    });
+    if (!result || !result.ok) {
+      if (!(result && result.canceled)) alert(`Save failed: ${(result && result.error) || 'Unknown error'}`);
+      return;
+    }
+    setProjectFile(normalizeProjectFile({
+      ...projectFile,
+      ...result,
+      name: result.name || (normalized.meta && normalized.meta.name) || null,
+    }));
+    refreshProjects();
+    showToast(result.downloaded ? 'Project downloaded' : 'Project saved');
+  }, [project, projectFile, refreshProjects, showToast]);
 
-  const handleSaveAs = useCallback(() => {
+  const handleSaveAs = useCallback(async () => {
     if (!project) return;
     const normalized = ensureProjectShape(project);
     const json = JSON.stringify(normalized, null, 2);
-    const api = window.api;
+    const api = getRendererApi();
     if (api && typeof api.saveProjectAs === 'function') {
-      api.saveProjectAs({
-        name: normalized.meta && normalized.meta.name ? normalized.meta.name : newProjectName,
+      const result = await api.saveProjectAs({
+        name: normalized.meta && normalized.meta.name ? normalized.meta.name : 'Untitled Project',
         projectJson: json,
-      }).then((result) => {
-        if (!result || !result.ok) {
-          if (!(result && result.canceled)) alert(`Save As failed: ${(result && result.error) || 'Unknown error'}`);
-          return;
-        }
-        setProjectFile({
-          projectPath: result.projectPath || null,
-          folderPath: result.folderPath || null,
-          name: result.name || (normalized.meta && normalized.meta.name) || null,
-        });
-        refreshProjects();
       });
+      if (!result || !result.ok) {
+        if (!(result && result.canceled)) alert(`Save As failed: ${(result && result.error) || 'Unknown error'}`);
+        return;
+      }
+      setProjectFile(normalizeProjectFile({
+        ...projectFile,
+        projectPath: result.projectPath || null,
+        folderPath: result.folderPath || null,
+        name: result.name || (normalized.meta && normalized.meta.name) || null,
+        storageKind: 'electron',
+      }));
+      refreshProjects();
+      showToast('Project saved');
       return;
     }
-    handleSave();
-  }, [project, newProjectName, handleSave, refreshProjects]);
+    const result = await saveBrowserProjectAs({
+      projectJson: json,
+      name: normalized.meta && normalized.meta.name ? normalized.meta.name : 'Untitled Project',
+      browserProjectId: projectFile.browserProjectId || projectFile.projectPath,
+      fileHandle: projectFile.fileHandle || null,
+      fileName: projectFile.fileName || null,
+    });
+    if (!result || !result.ok) {
+      if (!(result && result.canceled)) alert(`Save As failed: ${(result && result.error) || 'Unknown error'}`);
+      return;
+    }
+    setProjectFile(normalizeProjectFile({
+      ...projectFile,
+      ...result,
+      name: result.name || (normalized.meta && normalized.meta.name) || null,
+    }));
+    refreshProjects();
+    showToast(result.downloaded ? 'Project downloaded' : 'Project saved');
+  }, [project, projectFile, refreshProjects, showToast]);
 
   const handleLoad = useCallback(() => {
+    if (isPlaying) handlePlayToggle();
     refreshProjects();
     setShowProjectSelector(true);
-  }, [refreshProjects]);
+  }, [refreshProjects, isPlaying, handlePlayToggle]);
 
-  const handleLoadFromFile = useCallback(() => {
-    const api = window.api;
+  const handleLoadFromFile = useCallback(async () => {
+    if (isPlaying) handlePlayToggle();
+    const api = getRendererApi();
     if (api && typeof api.openProjectDialog === 'function') {
-      api.openProjectDialog().then((result) => {
-        if (!result || !result.ok) {
-          if (!(result && result.canceled)) alert(`Load failed: ${(result && result.error) || 'Unknown error'}`);
-          return;
-        }
-        openProjectFromContent(result.content, {
-          projectPath: result.projectPath || null,
-          folderPath: result.folderPath || null,
-          name: null,
-        });
+      const result = await api.openProjectDialog();
+      if (!result || !result.ok) {
+        if (!(result && result.canceled)) alert(`Load failed: ${(result && result.error) || 'Unknown error'}`);
+        return;
+      }
+      openProjectFromContent(result.content, {
+        projectPath: result.projectPath || null,
+        folderPath: result.folderPath || null,
+        name: null,
       });
       return;
     }
-  }, [openProjectFromContent]);
+    const result = await importBrowserProjectFromFile();
+    if (!result || !result.ok) {
+      if (!(result && result.canceled)) alert(`Load failed: ${(result && result.error) || 'Unknown error'}`);
+      return;
+    }
+    openProjectFromContent(result.content, result);
+    refreshProjects();
+  }, [openProjectFromContent, refreshProjects, isPlaying, handlePlayToggle]);
 
-  const handleLoadProjectFromList = useCallback((item) => {
-    const api = window.api;
+  const handleLoadProjectFromList = useCallback(async (item) => {
+    const api = getRendererApi();
     if (!item) return;
     if (api && typeof api.loadProject === 'function') {
-      api.loadProject(item.projectPath).then((result) => {
-        if (!result || !result.ok) return;
-        openProjectFromContent(result.content, { projectPath: result.projectPath, folderPath: result.folderPath, name: item.name });
-      });
+      const result = await api.loadProject(item.projectPath);
+      if (!result || !result.ok) return;
+      openProjectFromContent(result.content, { projectPath: result.projectPath, folderPath: result.folderPath, name: item.name });
       return;
     }
+    const result = await loadBrowserProject(item.projectPath || item.browserProjectId);
+    if (!result || !result.ok) {
+      alert(`Load failed: ${(result && result.error) || 'Unknown error'}`);
+      return;
+    }
+    openProjectFromContent(result.content, result);
   }, [openProjectFromContent]);
 
-  const handleNew = useCallback(() => {
+  const handleNew = useCallback(async (newProjectName, newProjectTemplate) => {
     const name = (newProjectName || 'Untitled Project').trim() || 'Untitled Project';
     const nextProject = createProjectFromTemplate(newProjectTemplate, { name });
+    const nextSceneId = guessInitialEditorSceneId(nextProject);
+    pendingScripts.current.clear();
+    setMainTab('world');
+    setConsoleOpen(false);
     setProject(nextProject);
     setShowProjectSelector(false);
-    setProjectFile({ projectPath: null, folderPath: null, name });
-    updateEditor({ selectedObjectId: null, selectedObjectIds: [], selectedScriptId: null, camera: { x: -240, y: -140, zoom: 1 }, brushValue: 'solid' });
+    setProjectFile(normalizeProjectFile({ name }));
+    updateEditor({
+      selectedObjectId: null,
+      selectedObjectIds: [],
+      selectedScriptId: null,
+      sceneId: nextSceneId,
+      camera: createFramedCamera(withSceneView(nextProject, nextSceneId), DEFAULT_EDITOR_CAMERA),
+      brushValue: 'solid',
+    });
     undoStackRef.current = [];
     redoStackRef.current = [];
-    const api = window.api;
+    const api = getRendererApi();
     if (api && typeof api.saveProject === 'function') {
-      api.saveProject({
+      const result = await api.saveProject({
         projectPath: null,
         name,
         projectJson: JSON.stringify(nextProject, null, 2),
-      }).then((result) => {
-        if (!result || !result.ok) return;
-        setProjectFile({
-          projectPath: result.projectPath || null,
-          folderPath: result.folderPath || null,
-          name: result.name || name,
-        });
-        refreshProjects();
       });
-    }
-  }, [updateEditor, newProjectName, newProjectTemplate, refreshProjects]);
-
-  const handlePatchProject = useCallback((patch) => {
-    setProject(prev => {
-      const merged = ensureProjectShape({ ...prev, ...patch });
-      const active = resolveActiveScene(merged);
-      if (!active) return merged;
-      return ensureProjectShape({ ...merged, world: active.world, objects: active.objects, activeSceneId: active.id });
-    });
-  }, []);
-
-  const openExportModal = useCallback(() => {
-    if (!project) return;
-    const normalized = ensureProjectShape(project);
-    const defaultTarget = (normalized.build && normalized.build.target) || 'html-zip';
-    setExportConfig(prev => ({
-      ...prev,
-      target: defaultTarget,
-      fileName: normalized.meta && normalized.meta.name ? normalized.meta.name : 'game',
-    }));
-    setExportProgress([]);
-    setShowExportModal(true);
-  }, [project]);
-
-  const handleExport = useCallback(() => {
-    if (isExporting) return;
-    const normalized = ensureProjectShape(project);
-    const target = exportConfig.target || 'html-zip';
-    const persistedProject = ensureProjectShape({
-      ...normalized,
-      build: { ...normalized.build, target },
-      exportOptions: {
-        includeAssets: exportConfig.includeAssets,
-        includeScripts: exportConfig.includeScripts,
-        minify: exportConfig.minify,
-        pwaOfflineCache: exportConfig.pwaOfflineCache,
-        electronSingleFile: exportConfig.electronSingleFile,
-        tarGzip: exportConfig.tarGzip,
-        desktopPlatform: exportConfig.desktopPlatform,
-        desktopFormat: exportConfig.desktopFormat,
-      },
-    });
-    setProject(persistedProject);
-
-    let projectForExport = JSON.parse(JSON.stringify(persistedProject));
-    if (!exportConfig.includeAssets) projectForExport = stripAssetsForExport(projectForExport);
-    if (!exportConfig.includeScripts) projectForExport = stripScriptsForExport(projectForExport);
-
-    const json = exportConfig.minify ? JSON.stringify(projectForExport) : JSON.stringify(projectForExport, null, 2);
-    const html = buildExportHtml(projectForExport, json, target, { minify: exportConfig.minify });
-    const baseName = (exportConfig.fileName || projectForExport.meta.name || 'game').trim();
-
-    const electronApi = window.api && typeof window.api.exportBuild === 'function' ? window.api : null;
-    if (electronApi) {
-      setIsExporting(true);
-      setExportProgress((prev) => [...prev, `Starting export for ${target}...`]);
-      electronApi.exportBuild({
-        target,
-        fileName: baseName,
-        html,
-        projectJson: json,
-        options: {
-          includeAssets: exportConfig.includeAssets,
-          includeScripts: exportConfig.includeScripts,
-          minify: exportConfig.minify,
-          pwaOfflineCache: exportConfig.pwaOfflineCache,
-          electronSingleFile: exportConfig.electronSingleFile,
-          tarGzip: exportConfig.tarGzip,
-          desktopPlatform: exportConfig.desktopPlatform,
-          desktopFormat: exportConfig.desktopFormat,
-        },
-      }).then((result) => {
-        setIsExporting(false);
-        if (result && result.ok) {
-          setShowExportModal(false);
-          addLog({ type: 'info', message: `Exported build target: ${target}`, time: new Date().toLocaleTimeString() });
-          if (result.warning) {
-            addLog({ type: 'warn', message: result.warning, time: new Date().toLocaleTimeString() });
-          }
-        } else if (result && result.canceled) {
-          addLog({ type: 'warn', message: 'Export canceled', time: new Date().toLocaleTimeString() });
-        } else {
-          addLog({ type: 'error', message: `Export failed: ${(result && result.error) || 'Unknown error'}`, time: new Date().toLocaleTimeString() });
-        }
-      });
+      if (!result || !result.ok) return;
+      setProjectFile(normalizeProjectFile({
+        projectPath: result.projectPath || null,
+        folderPath: result.folderPath || null,
+        name: result.name || name,
+        storageKind: 'electron',
+      }));
+      refreshProjects();
       return;
     }
+    if (!browserProjectCapabilities.hasLocalStorage) return;
+    const result = await saveBrowserProject({
+      projectJson: JSON.stringify(nextProject, null, 2),
+      name,
+    });
+    if (!result || !result.ok) return;
+    setProjectFile(normalizeProjectFile({ ...result, name: result.name || name }));
+    refreshProjects();
+  }, [updateEditor, refreshProjects, browserProjectCapabilities.hasLocalStorage]);
 
-    const blob = new Blob([html], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = baseName + '.html'; a.click();
-    URL.revokeObjectURL(url);
-    setShowExportModal(false);
-    addLog({ type: 'info', message: `Exported fallback HTML: ${target}`, time: new Date().toLocaleTimeString() });
-  }, [project, addLog, exportConfig, isExporting]);
+  const openExportModal = useCallback(() => {
+    if (project) setShowExportModal(true);
+  }, [project]);
 
   // ---- Bottom panel resize ----
   const handleResizeStart = useCallback((e) => {
@@ -1445,17 +1717,27 @@ def on_update(self, engine, dt):
   // ---- Keyboard shortcuts ----
   useEffect(() => {
     function handleKey(e) {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
-      if (e.target.closest('.cm-editor')) return;
+      if (e.defaultPrevented || showExportModal || showProjectSelector || document.querySelector('[role="dialog"]')) return;
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key === 'z') { e.preventDefault(); handleUndo(); }
-      if (mod && e.key === 'y') { e.preventDefault(); handleRedo(); }
-      if (mod && e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); handleSaveAs(); }
-      if (mod && e.key === 's') { e.preventDefault(); handleSave(); }
-      if (mod && e.key === 'd') { e.preventDefault(); if (editorState.selectedObjectId) handleDuplicateObject(editorState.selectedObjectId); }
+      const saveShortcut = mod && e.key.toLowerCase() === 's';
+      if (e.target.matches('input, select, textarea') && !(mainTab === 'settings' && saveShortcut)) return;
+      if (e.target.closest('.cm-editor, .popover-panel')) return;
+      if (!isPlaying && mod && e.key === 'z') { e.preventDefault(); handleUndo(); }
+      if (!isPlaying && mod && e.key === 'y') { e.preventDefault(); handleRedo(); }
+      if (saveShortcut) { e.preventDefault(); if (e.shiftKey) handleSaveAs(); else handleSave(); }
+      if (!isPlaying && mainTab === 'world' && mod && e.key === 'd') { e.preventDefault(); if (editorState.selectedObjectId) handleDuplicateObject(editorState.selectedObjectId); }
       if (e.key === 'F5') { e.preventDefault(); handlePlayToggle(); }
-      if (!isPlaying) {
+      if (isPlaying && playDisplay.allowFullscreen !== false && (e.key === 'F11' || (e.altKey && e.key === 'Enter'))) {
+        e.preventDefault();
+        handleTogglePlayFullscreen();
+        return;
+      }
+      if (mainTab !== 'world') return;
+      if (!isPlaying && !mod) {
+        if (e.key === 'c') updateEditor({ showColliders: !editorState.showColliders });
         if (e.key === 'b') updateEditor({ activeTool: 'brush' });
+        if (e.key === 'x') updateEditor({ activeTool: 'erase' });
+        if (e.key === 'p') updateEditor({ activeTool: 'place' });
         if (e.key === 'f') updateEditor({ activeTool: 'fill' });
         if (e.key === 'v') updateEditor({ activeTool: 'select' });
         if (e.key === 'g') updateEditor({ activeTool: 'worldMove' });
@@ -1467,7 +1749,7 @@ def on_update(self, engine, dt):
         const isPan = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'a', 'd', 's'].includes(e.key);
         if (isPan && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
-          const cam = editorState.camera;
+          const cam = { ...editorState.camera, frame: null };
           if (e.key === 'ArrowLeft' || e.key === 'a') updateEditor({ camera: { ...cam, x: cam.x - camStep } });
           if (e.key === 'ArrowRight' || e.key === 'd') updateEditor({ camera: { ...cam, x: cam.x + camStep } });
           if (e.key === 'ArrowUp' || e.key === 'w') updateEditor({ camera: { ...cam, y: cam.y - camStep } });
@@ -1495,33 +1777,19 @@ def on_update(self, engine, dt):
     }
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [handleUndo, handleRedo, handleSave, handleSaveAs, handlePlayToggle, updateEditor, editorState.camera, editorState.selectedObjectId, editorState.selectedObjectIds, handleRemoveObject, handleDuplicateObject, isPlaying, pushUndo, mutateActiveScene]);
+  }, [showProjectSelector, showExportModal, mainTab, editorState.showColliders, handleUndo, handleRedo, handleSave, handleSaveAs, handlePlayToggle, handleTogglePlayFullscreen, updateEditor, editorState.camera, editorState.selectedObjectId, editorState.selectedObjectIds, handleRemoveObject, handleDuplicateObject, isPlaying, playDisplay.allowFullscreen, pushUndo, mutateActiveScene]);
 
   useEffect(() => {
     if (!window.api || typeof window.api.onMenuEvent !== 'function') return;
     const unbind = window.api.onMenuEvent((eventName) => {
+      if (showExportModal || document.querySelector('[role="dialog"]')) return;
       if (eventName === 'menu-save') handleSave();
       if (eventName === 'menu-save-as') handleSaveAs();
       if (eventName === 'menu-load') handleLoad();
       if (eventName === 'menu-export') openExportModal();
     });
     return () => { if (typeof unbind === 'function') unbind(); };
-  }, [handleSave, handleSaveAs, handleLoad, openExportModal]);
-
-  useEffect(() => {
-    if (!window.api || typeof window.api.onExportProgress !== 'function') return;
-    const unbind = window.api.onExportProgress((entry) => {
-      if (!entry || !entry.message) return;
-      setExportProgress((prev) => [...prev.slice(-199), entry.message]);
-    });
-    return () => { if (typeof unbind === 'function') unbind(); };
-  }, []);
-
-  useEffect(() => {
-    if (exportConfig.target !== 'electron-exe') return;
-    if (desktopFormats.includes(exportConfig.desktopFormat)) return;
-    setExportConfig((prev) => ({ ...prev, desktopFormat: desktopFormats[0] || 'portable' }));
-  }, [exportConfig.target, exportConfig.desktopFormat, desktopFormats]);
+  }, [handleSave, handleSaveAs, handleLoad, openExportModal, showExportModal]);
 
   useEffect(() => {
     const theme = (project && project.editorTheme) || 'slate';
@@ -1532,199 +1800,26 @@ def on_update(self, engine, dt):
   return (
     <>
       {(showProjectSelector || !project) && (
-        <Modal
-          open={true}
-          title={null}
-          onClose={() => { if (project) setShowProjectSelector(false); }}
-          maxWidth={980}
-          minWidth={760}
-          showHeader={false}
-          resizable={false}
-        >
-          <div style={{ display: 'grid', gap: 14, minWidth: 360, width: 'min(920px, 90vw)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px solid var(--border)', borderRadius: 10, padding: '12px 14px', background: 'linear-gradient(145deg, rgba(14,23,37,0.95), rgba(8,15,28,0.95))' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-                <KozLogo size={52} />
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 18, fontWeight: 700, lineHeight: 1.1 }}>Project Hub</div>
-                  <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {projectsRoot || 'Using current projects folder'}
-                  </div>
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                <span style={{ fontSize: 11, border: '1px solid var(--border)', borderRadius: 999, padding: '3px 8px', color: 'var(--text-muted)' }}>
-                  {availableProjects.length} project{availableProjects.length === 1 ? '' : 's'}
-                </span>
-                {!!project && (
-                  <button className="btn btn-sm" onClick={() => setShowProjectSelector(false)} aria-label="Close project hub">
-                    <Icon name="close" />
-                    Close
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 320px) minmax(0, 1fr)', gap: 12 }}>
-              <div style={{ display: 'grid', gap: 10, border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: 'rgba(15,23,42,0.65)' }}>
-                <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--text-muted)' }}>Quick Start</div>
-                <input
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleNew();
-                    }
-                  }}
-                  placeholder="Project name"
-                  style={{ width: '100%', padding: '9px 10px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-                />
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {PROJECT_TEMPLATES.map((template) => {
-                    const selected = template.id === newProjectTemplate;
-                    return (
-                      <button
-                        key={template.id}
-                        type="button"
-                        onClick={() => setNewProjectTemplate(template.id)}
-                        aria-pressed={selected}
-                        style={{
-                          width: '100%',
-                          textAlign: 'left',
-                          borderRadius: 8,
-                          border: selected ? '1px solid rgba(56,189,248,0.9)' : '1px solid var(--border)',
-                          background: selected ? 'rgba(8,47,73,0.9)' : 'rgba(15,23,42,0.75)',
-                          color: 'var(--text)',
-                          padding: '10px 12px',
-                          cursor: 'pointer',
-                          display: 'grid',
-                          gap: 4,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <div style={{ fontSize: 13, fontWeight: 700 }}>{template.label}</div>
-                          <span style={{ marginLeft: 'auto', fontSize: 10, letterSpacing: 0.4, textTransform: 'uppercase', color: selected ? '#bae6fd' : 'var(--text-muted)' }}>
-                            {template.badge}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 12, color: selected ? '#e0f2fe' : 'var(--text-muted)', lineHeight: 1.35 }}>
-                          {template.description}
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.35 }}>
-                          {template.note}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-                <button className="btn btn-lg" style={{ width: '100%', justifyContent: 'center' }} onClick={handleNew} aria-label="Create new project">
-                  <Icon name="new" />
-                  {selectedProjectTemplate && selectedProjectTemplate.id === 'blank'
-                    ? 'Create Blank Project'
-                    : `Create ${selectedProjectTemplate.label}`}
-                </button>
-                <button className="btn btn-lg" style={{ width: '100%', justifyContent: 'center' }} onClick={handleLoadFromFile} aria-label="Load project from file dialog">
-                  <Icon name="load" />
-                  Load From File
-                </button>
-                <div style={{ color: 'var(--text-muted)', fontSize: 11, lineHeight: 1.35 }}>
-                  Save uses the projects folder directly, so template creation is an instant clone.
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gap: 8, border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: 'rgba(2,8,23,0.65)', minHeight: 320 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--text-muted)' }}>Recent Projects</div>
-                  <div style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: 11 }}>
-                    {filteredProjects.length} visible
-                  </div>
-                </div>
-                <input
-                  value={projectSearch}
-                  onChange={(e) => setProjectSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filteredProjects.length > 0) {
-                      e.preventDefault();
-                      handleLoadProjectFromList(filteredProjects[0]);
-                    }
-                  }}
-                  placeholder="Search by project or folder..."
-                  aria-label="Search projects"
-                  style={{ width: '100%', padding: '8px 10px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-                />
-                <div style={{ border: '1px solid var(--border)', borderRadius: 8, background: '#0b1220', maxHeight: '42vh', overflow: 'auto' }}>
-                  {filteredProjects.length === 0 && (
-                    <div style={{ color: 'var(--text-muted)', fontSize: 12, padding: 12 }}>
-                      {availableProjects.length === 0 ? 'No projects found yet.' : 'No projects match your search.'}
-                    </div>
-                  )}
-                  {filteredProjects.map((item) => {
-                    const isCurrent = !!(projectFile && projectFile.projectPath && projectFile.projectPath === item.projectPath);
-                    return (
-                      <button
-                        key={item.projectPath}
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => handleLoadProjectFromList(item)}
-                        style={{
-                          width: '100%',
-                          justifyContent: 'space-between',
-                          border: 'none',
-                          borderBottom: '1px solid var(--border)',
-                          borderRadius: 0,
-                          background: isCurrent ? 'rgba(59,130,246,0.12)' : 'transparent',
-                          paddingTop: 7,
-                          paddingBottom: 7,
-                        }}
-                        aria-label={`Open ${item.name || 'project'}`}
-                      >
-                        <span style={{ textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            <Icon name="folder" />
-                            {item.name}
-                            {isCurrent && <span style={{ fontSize: 10, color: '#93c5fd' }}>CURRENT</span>}
-                          </span>
-                          <span style={{ color: 'var(--text-muted)', fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.folderPath || ''}</span>
-                        </span>
-                        <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 10 }}>{formatProjectTimestamp(item.updatedAt)}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-        </Modal>
+        <ProjectHub
+          projects={availableProjects} currentPath={projectFile?.projectPath}
+          root={projectsRoot || (isElectronProjectMode ? 'Projects folder' : getBrowserProjectsRootLabel())}
+          loadLabel={loadFromFileLabel} hint={projectSaveHint}
+          onClose={project ? () => setShowProjectSelector(false) : null}
+          onOpen={handleLoadProjectFromList} onLoad={handleLoadFromFile} onCreate={handleNew}
+        />
       )}
       {!(showProjectSelector || !project) && (
-        // ...existing code for the editor layout...
-        <div className="editor-layout" style={{ gridTemplateColumns: `${leftWidth}px 1fr ${rightWidth}px` }}>
-          <Toolbar project={projectView} editorState={editorState} isPlaying={isPlaying}
-            onToolChange={(tool) => updateEditor({ activeTool: tool })}
-            onBrushChange={(val) => updateEditor({ brushValue: getBrushValue({ brushValue: val }) })}
-            onGizmoModeChange={(mode, snapOverride) => updateEditor({
-              gizmoMode: mode,
-              activeTool: 'select',
-              ...(snapOverride !== undefined ? { snapToGrid: snapOverride } : {}),
-            })}
-            onUndo={handleUndo} onRedo={handleRedo}
-            onNewProject={handleNew} onSaveProject={handleSave} onSaveAsProject={handleSaveAs} onLoadProject={handleLoadFromFile}
-            onExport={openExportModal} onPlayToggle={handlePlayToggle}
-            undoCount={undoStackRef.current.length} redoCount={redoStackRef.current.length}
-            onAlignObjects={handleAlignObjects} />
+        <div className={`editor-layout workspace-${isPlaying ? 'play' : mainTab}`} style={{ '--left-panel': leftWidth + 'px', '--right-panel': rightWidth + 'px' }}>
+          <Toolbar project={projectView} mainTab={mainTab} onChangeTab={setMainTab} isPlaying={isPlaying}
+            onUndo={handleUndo} onRedo={handleRedo} onNewProject={handleLoad} onSaveProject={handleSave}
+            onSaveAsProject={handleSaveAs} onLoadProject={handleLoadFromFile} onExport={openExportModal}
+            onPlayToggle={handlePlayToggle} undoCount={undoStackRef.current.length} redoCount={redoStackRef.current.length} />
 
-          <div className="editor-left" style={{ width: leftWidth, overflow: 'auto' }}>
-            <div className="resize-handle-h" onMouseDown={handleLeftResizeStart} style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 5, cursor: 'ew-resize', zIndex: 10 }} />
-            <WorldTools
-              project={projectView}
-              editorState={editorState}
-              onUpdateCamera={handleUpdateCamera}
-              onToggleGrid={handleToggleGrid}
-              onResizeWorld={handleResizeWorld}
-              onResetView={handleFrameScene}
-            />
-            <ObjectList
+          {mainTab === 'world' && !isPlaying && <aside className="editor-left">
+            <div className="resize-handle-h" onMouseDown={handleLeftResizeStart} />
+            <SceneSwitcher project={project} value={editorState.sceneId} onChange={handleSelectScene}
+              onManage={() => setMainTab('scenes')} />
+            <ObjectList key={editorState.sceneId}
               project={projectView}
               editorState={editorState}
               onSelectObject={handleSelectObject}
@@ -1734,69 +1829,72 @@ def on_update(self, engine, dt):
               onDuplicateObject={handleDuplicateObject}
               onReparentObject={handleReparentObject}
             />
-          </div>
+          </aside>}
 
-          <div className="editor-center">
-            <div className="main-tabs" style={{ display: 'flex', borderBottom: '1px solid var(--border)', background: '#181c24' }}>
-              {['world', 'scripts', 'assets', 'scenes', 'settings'].map(tab => (
-                <button
-                  key={tab}
-                  className={`main-tab ${mainTab === tab ? 'active' : ''}`}
-                  style={{
-                    padding: '8px 20px',
-                    border: 'none',
-                    background: mainTab === tab ? '#23283a' : 'transparent',
-                    color: mainTab === tab ? '#fff' : '#aaa',
-                    fontWeight: mainTab === tab ? 600 : 400,
-                    cursor: 'pointer',
-                    outline: 'none',
-                    borderBottom: mainTab === tab ? '2px solid #4ade80' : '2px solid transparent',
-                    transition: 'background 0.15s, color 0.15s',
-                  }}
-                  onClick={() => setMainTab(tab)}
-                >
-                  {tab === 'world'
-                    ? 'World / Game'
-                    : tab === 'scripts'
-                      ? `Scripts (${projectView && Array.isArray(projectView.scripts) ? projectView.scripts.length : 0})`
-                      : tab === 'assets'
-                        ? 'Assets'
-                        : tab === 'scenes'
-                          ? `Scenes (${project && Array.isArray(project.scenes) ? project.scenes.length : 0})`
-                          : 'Settings'}
-                </button>
-              ))}
-            </div>
-
+          <main className="editor-center">
             {mainTab === 'world' && (
               <>
-                <div className="editor-viewport">
+                {!isPlaying && <WorldToolbar project={projectView} editorState={editorState} updateEditor={updateEditor}
+                  onAlignObjects={handleAlignObjects} onFrame={handleFrameScene} onToggleGrid={handleToggleGrid} />}
+                <div className="editor-viewport" ref={playViewportRef} style={{ background: playDisplay.backgroundColor }}>
                   {isPlaying ? (
                     <div
+                      ref={playShellRef}
                       style={{
-                        position: 'relative',
-                        width: projectView.meta.resolution.width,
-                        height: projectView.meta.resolution.height,
-                        maxWidth: '100%',
-                        maxHeight: '100%',
-                        margin: '0 auto',
+                        position: 'absolute',
+                        inset: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        overflow: 'hidden',
+                        background: playDisplay.backgroundColor,
                       }}
                     >
-                      <canvas
-                        ref={playCanvas2dRef}
-                        width={projectView.meta.resolution.width}
-                        height={projectView.meta.resolution.height}
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block', background: '#0b1220' }}
-                        tabIndex={0}
-                      />
-                      <canvas
-                        ref={playCanvas3dRef}
-                        width={projectView.meta.resolution.width}
-                        height={projectView.meta.resolution.height}
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'none', background: '#0b1220' }}
-                        tabIndex={0}
-                      />
-                      <div ref={playUiRootRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+                      {playDisplay.allowFullscreen !== false && playDisplay.showFullscreenButton !== false && (
+                        <button
+                          className="btn btn-sm"
+                          onClick={handleTogglePlayFullscreen}
+                          style={{ position: 'absolute', top: 12, right: 12, zIndex: 5 }}
+                          title="Toggle fullscreen (F11 or Alt+Enter)"
+                          aria-pressed={isPlayFullscreen}
+                        >
+                          <Icon name={isPlayFullscreen ? 'fullscreenExit' : 'fullscreen'} />
+                          {isPlayFullscreen ? 'Windowed' : 'Fullscreen'}
+                        </button>
+                      )}
+                      <div
+                        className="play-stage"
+                        style={{
+                          position: 'relative',
+                          flex: 'none',
+                          width: playStageLayout.width,
+                          height: playStageLayout.height,
+                          overflow: 'hidden',
+                          boxShadow: isPlayFullscreen ? 'none' : '0 20px 60px rgba(2, 8, 23, 0.55)',
+                          background: playDisplay.backgroundColor,
+                        }}
+                      >
+                        <canvas
+                          ref={playCanvas2dRef}
+                          width={playResolution.width}
+                          height={playResolution.height}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block', background: playDisplay.backgroundColor }}
+                          tabIndex={0}
+                        />
+                        <canvas
+                          ref={playCanvas3dRef}
+                          width={playResolution.width}
+                          height={playResolution.height}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'none', background: playDisplay.backgroundColor }}
+                          tabIndex={0}
+                        />
+                        <div ref={playUiRootRef} className="play-overlay" style={{
+                          position: 'absolute', inset: 0, pointerEvents: 'none', transformOrigin: 'top left',
+                          width: playResolution.width,
+                          height: playResolution.height,
+                          transform: `scale(${playStageLayout.width / playResolution.width}, ${playStageLayout.height / playResolution.height})`,
+                        }} />
+                      </div>
                     </div>
                   ) : (
                     <Viewport project={projectView} editorState={editorState}
@@ -1820,46 +1918,14 @@ def on_update(self, engine, dt):
                       onDropAsset={handleDropAsset} />
                   )}
                 </div>
-                <div className="resize-handle" onMouseDown={handleResizeStart} />
-                <div className="editor-bottom" style={{ height: bottomHeight }}>
-                  <div className="bottom-tabs">
-                    {['timeline', 'console'].map(tab => (
-                      <button key={tab} className={`bottom-tab ${bottomTab === tab ? 'active' : ''}`} onClick={() => setBottomTab(tab)}>
-                        {tab === 'timeline'
-                          ? `Timeline (${projectView && Array.isArray(projectView.animations) ? projectView.animations.length : 0})`
-                          : `Console (${logs.length})`}
-                      </button>
-                    ))}
-                  </div>
-                  <div style={{ flex: 1, minHeight: 0 }}>
-                    {bottomTab === 'timeline' && (
-                      <Timeline
-                        project={projectView}
-                        onUpdateAnimation={handleUpdateAnimation}
-                        onAddAnimation={handleAddAnimation}
-                        onDeleteAnimation={handleDeleteAnimation}
-                        onAddTrack={handleAddTrack}
-                        onAddKeyframe={handleAddKeyframe}
-                      />
-                    )}
-                    {bottomTab === 'console' && (
-                      <ConsolePanel
-                        logs={logs}
-                        onClear={() => setLogs([])}
-                        onCommand={(cmd) => execute && execute(cmd)}
-                        isRunning={isPlaying}
-                        onStop={stopPlay}
-                      />
-                    )}
-                  </div>
-                </div>
               </>
             )}
             {mainTab === 'scripts' && (
-              <div style={{ flex: 1, minHeight: 0 }}>
+              <div className="editor-tab-panel">
                 <ScriptEditor
                   project={projectView}
                   onUpdateScript={handleUpdateScript}
+                  onScriptSaved={handleScriptSaved}
                   onAddScript={handleAddScript}
                   onDeleteScript={handleDeleteScript}
                   selectedId={editorState.selectedScriptId}
@@ -1869,143 +1935,106 @@ def on_update(self, engine, dt):
                 />
               </div>
             )}
-            {mainTab === 'assets' && (
-              <div style={{ flex: 1, minHeight: 0 }}>
-                <SystemsTab
-                  mode="assets"
-                  project={project}
-                  selectedObjectId={editorState.selectedObjectId}
-                  onPatchProject={handlePatchProject}
-                  onSelectObject={handleSelectObject}
-                />
-              </div>
-            )}
             {mainTab === 'scenes' && (
-              <div style={{ flex: 1, minHeight: 0 }}>
-                <SystemsTab
-                  mode="scenes"
-                  project={project}
-                  selectedObjectId={editorState.selectedObjectId}
-                  onPatchProject={handlePatchProject}
-                  onSelectObject={handleSelectObject}
-                />
-              </div>
+              <SceneBrowser project={project} selectedSceneId={editorState.sceneId}
+                onPatchProject={handlePatchProject} onSelectScene={handleSelectScene} onOpenScene={openScene}
+                onSetStartScene={activeSceneId => handlePatchProject({ activeSceneId })} />
             )}
             {mainTab === 'settings' && (
-              <div style={{ flex: 1, minHeight: 0 }}>
+              <Settings project={project} scene={resolveScene(project, editorState.sceneId)}
+                nativeExport={typeof rendererApi?.exportBuild === 'function'}
+                onPatchProject={handlePatchProject} onClearSelection={() => handleSelectObject(null)} />
+            )}
+            {mainTab === 'assets' && (
+              <div className="editor-tab-panel">
                 <SystemsTab
-                  mode="settings"
                   project={project}
                   selectedObjectId={editorState.selectedObjectId}
+                  selectedSceneId={editorState.sceneId}
                   onPatchProject={handlePatchProject}
-                  onSelectObject={handleSelectObject}
+                  onPlaceImage={placeImage}
+                  onOpenScene={openScene}
+                  onEditPrefabSource={handleEditPrefabSource}
+                  onCreatePrefabFromObject={handleCreatePrefabFromObject}
+                  onSavePrefabVariantFromObject={handleSavePrefabVariantFromObject}
                 />
               </div>
             )}
-          </div>
-          <div className="editor-right" style={{ width: rightWidth, overflow: 'auto' }}>
-            <div className="resize-handle-h" onMouseDown={handleRightResizeStart} style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 5, cursor: 'ew-resize', zIndex: 10 }} />
-            <Inspector
-              project={projectView}
-              editorState={editorState}
-              onUpdateObject={handleUpdateObject}
-              onUpdateComponent={handleUpdateComponent}
-              onRemoveComponent={handleRemoveComponent}
-              onCreatePrefabFromObject={handleCreatePrefabFromObject}
-              onUnlinkPrefab={handleUnlinkPrefab}
-            />
+          </main>
+          {mainTab === 'world' && !isPlaying && <aside className="editor-right">
+            <div className="resize-handle-h" onMouseDown={handleRightResizeStart} />
+            <div className="inspector-scroll">
+              <div className="panel-heading">
+                <Icon name="settings" size={16} />Inspector
+                {editorState.selectedObjectId && <button className="tool-button" title="Show world properties" onClick={() => handleSelectObject(null)}>
+                  <Icon name="close" />
+                </button>}
+              </div>
+              {!projectView.objects.some(obj => obj.id === editorState.selectedObjectId) ? (
+                <WorldTools key={`${editorState.sceneId}:${projectView.world.cols}:${projectView.world.rows}`}
+                  project={projectView} editorState={editorState} onResizeWorld={handleResizeWorld}
+                  onManage={() => setMainTab('scenes')} onToggleLabels={() => updateEditor({ showLabels: !editorState.showLabels })} />
+              ) : (
+                <Inspector
+                  project={projectView}
+                  editorState={editorState}
+                  onUpdateObject={handleUpdateObject}
+                  onUpdateComponent={handleUpdateComponent}
+                  onRemoveComponent={handleRemoveComponent}
+                  onCreatePrefabFromObject={handleCreatePrefabFromObject}
+                  onUnlinkPrefab={handleUnlinkPrefab}
+                  onEditPrefabSource={handleEditPrefabSource}
+                  onSelectPrefabVariant={handleSelectPrefabVariant}
+                  onResetPrefabOverrides={handleResetPrefabOverrides}
+                  onResetPrefabOverridePath={handleResetPrefabOverridePath}
+                  onSavePrefabVariantFromObject={handleSavePrefabVariantFromObject}
+                />
+              )}
+            </div>
+          </aside>}
+          <div className="editor-dock">
+            {consoleOpen && <>
+              <div className="resize-handle" onMouseDown={handleResizeStart} />
+              <div className="editor-bottom" id="console-panel" style={{ height: bottomHeight }}>
+                <ConsolePanel logs={logs} onClear={() => setLogs([])} onCommand={cmd => execute && execute(cmd)}
+                  isRunning={isPlaying} onStop={handlePlayToggle} />
+              </div>
+            </>}
+            <div className="editor-statusbar">
+              <button className="console-toggle" aria-expanded={consoleOpen} aria-controls="console-panel" onClick={() => setConsoleOpen(!consoleOpen)}>
+                <Icon name="console" />Console <span className={logs.some(log => log.type === 'error') ? 'has-error' : ''}>{logs.length}</span>
+                <Icon name={consoleOpen ? 'chevronDown' : 'chevronRight'} size={11} />
+              </button>
+              <span className="truncate">{isPlaying ? project.meta.name : resolveScene(project, editorState.sceneId)?.name}</span>
+              <div className="status-end">
+                {mainTab === 'world' && !isPlaying && <span>{Math.round(editorState.camera.zoom * 100)}%</span>}
+                <span>{playResolution.width} × {playResolution.height}</span>
+                <span className="editor-mode">{isPlaying ? 'Playing' : 'Edit mode'}</span>
+              </div>
+            </div>
           </div>
         </div>
       )}
-      <Modal open={showExportModal} title="Export Project" onClose={() => setShowExportModal(false)}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div className="field">
-            <label>Target</label>
-            <select value={exportConfig.target} onChange={(e) => setExportConfig(prev => ({ ...prev, target: e.target.value }))}>
-              <option value="electron-exe">Electron based EXE</option>
-              <option value="pwa">PWA</option>
-              <option value="html-zip">HTML/ZIP</option>
-              <option value="single-html">Single HTML</option>
-              <option value="tarball">Tarball</option>
-            </select>
-          </div>
-          <div className="field">
-            <label>Filename</label>
-            <input
-              value={exportConfig.fileName}
-              onChange={(e) => setExportConfig(prev => ({ ...prev, fileName: e.target.value }))}
-              placeholder="Build file name"
-            />
-          </div>
-          <div className="field">
-            <label>Assets</label>
-            <input type="checkbox" checked={exportConfig.includeAssets} onChange={(e) => setExportConfig(prev => ({ ...prev, includeAssets: e.target.checked }))} />
-            <label>Scripts</label>
-            <input type="checkbox" checked={exportConfig.includeScripts} onChange={(e) => setExportConfig(prev => ({ ...prev, includeScripts: e.target.checked }))} />
-            <label>Minify</label>
-            <input type="checkbox" checked={exportConfig.minify} onChange={(e) => setExportConfig(prev => ({ ...prev, minify: e.target.checked }))} />
-          </div>
-          {exportConfig.target === 'pwa' && (
-            <div className="field">
-              <label>Offline Cache</label>
-              <input type="checkbox" checked={exportConfig.pwaOfflineCache} onChange={(e) => setExportConfig(prev => ({ ...prev, pwaOfflineCache: e.target.checked }))} />
-            </div>
-          )}
-          {exportConfig.target === 'electron-exe' && (
-            <>
-              <div className="field">
-                <label>Platform</label>
-                <select value={exportConfig.desktopPlatform} onChange={(e) => setExportConfig(prev => ({ ...prev, desktopPlatform: e.target.value }))}>
-                  <option value="auto">Auto (current OS)</option>
-                  <option value="win">Windows</option>
-                  <option value="linux">Linux</option>
-                  <option value="mac">macOS</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>Format</label>
-                <select value={exportConfig.desktopFormat} onChange={(e) => setExportConfig(prev => ({ ...prev, desktopFormat: e.target.value }))}>
-                  {desktopFormats.map((fmt) => (
-                    <option key={`desktop-fmt-${fmt}`} value={fmt}>{fmt}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>Single File</label>
-                <input type="checkbox" checked={exportConfig.electronSingleFile} onChange={(e) => setExportConfig(prev => ({ ...prev, electronSingleFile: e.target.checked }))} />
-              </div>
-            </>
-          )}
-          {exportConfig.target === 'tarball' && (
-            <div className="field">
-              <label>gzip</label>
-              <input type="checkbox" checked={exportConfig.tarGzip} onChange={(e) => setExportConfig(prev => ({ ...prev, tarGzip: e.target.checked }))} />
-            </div>
-          )}
-          {exportProgress.length > 0 && (
-            <div style={{ border: '1px solid var(--border)', borderRadius: 4, padding: 6, background: '#0b1220', maxHeight: 120, overflow: 'auto', fontFamily: "'JetBrains Mono', monospace", fontSize: 11 }}>
-              {exportProgress.map((line, i) => (
-                <div key={`exp-line-${i}`} style={{ color: '#94a3b8' }}>{line}</div>
-              ))}
-            </div>
-          )}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-            <button className="btn btn-sm" onClick={() => setShowExportModal(false)} disabled={isExporting}>Cancel</button>
-            <button className="btn btn-sm btn-play" onClick={handleExport} disabled={isExporting}>{isExporting ? 'Exporting...' : 'Export'}</button>
-          </div>
-        </div>
-      </Modal>
-      {toast && (
-        <div style={{
-          position: 'fixed', bottom: 24, left: '50%', transform: 'translateX(-50%)',
-          background: '#22c55e', color: '#0b1220', padding: '8px 20px', borderRadius: 6,
-          fontSize: 13, fontWeight: 600, zIndex: 9999, pointerEvents: 'none',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.4)',
-        }}>
-          {toast}
-        </div>
+      {variantDialog && <NameDialog {...variantDialog} label="Variant name" onClose={() => setVariantDialog(null)} />}
+      {showExportModal && project && (
+        <ExportDialog
+          project={project}
+          projectFile={projectFile}
+          api={rendererApi}
+          pendingScripts={pendingScripts.current}
+          onClose={() => setShowExportModal(false)}
+          onSuccess={(build, exportOptions, path) => {
+            setProject(prev => ({ ...prev, build, exportOptions }));
+            setShowExportModal(false);
+            const message = 'Exported ' + path;
+            addLog({ type: 'info', message, time: new Date().toLocaleTimeString() });
+            showToast(message, 4500);
+          }}
+          onError={message => addLog({ type: 'error', message, time: new Date().toLocaleTimeString() })}
+        />
       )}
-            </>
-          );
+      {toast && <div className="editor-toast" role="status">{toast}</div>}
+    </>
+  );
 }
 export default App;

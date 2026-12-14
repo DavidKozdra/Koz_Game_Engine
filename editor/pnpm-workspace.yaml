@@ -1,0 +1,11 @@
+# electron-builder 24 packages a conventional node_modules tree. Its dependency
+# collector misses transitive dependencies behind pnpm's isolated symlinks.
+nodeLinker: hoisted
+
+allowBuilds:
+  electron: true
+  esbuild: true
+
+# The legacy reader can stop after the first ZIP entry on Node 24.16+ and 26.
+overrides:
+  'extract-zip>yauzl': ^3.3.1

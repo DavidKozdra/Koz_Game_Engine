@@ -28,19 +28,147 @@
     let scriptInstances = [];
     let cssStyleElements = new Map();
     let animationClips = [];
+    let _clipIndex = new Map();
+    let _animStates = new Map();
     let audioService = null;
     let running = false;
     let elapsed = 0;
+    let pressedKeys = new Set();
+    let removeInputListeners = null;
     // --- Performance: object ID index for O(1) lookups ---
     let _objectIndex = new Map();
     let _cachedEngineApi = null;
     let _engineApiDirty = true;
+
+    function resolveKeyCode(event) {
+      if (!event) return 0;
+      const numeric = Number(event.keyCode || event.which);
+      if (Number.isFinite(numeric) && numeric > 0) return numeric;
+      const code = typeof event.code === "string" ? event.code : "";
+      if (code === "Space") return 32;
+      if (code === "ArrowLeft") return 37;
+      if (code === "ArrowUp") return 38;
+      if (code === "ArrowRight") return 39;
+      if (code === "ArrowDown") return 40;
+      if (code === "ShiftLeft" || code === "ShiftRight") return 16;
+      if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);
+      const key = typeof event.key === "string" ? event.key : "";
+      if (key === " ") return 32;
+      if (key === "ArrowLeft") return 37;
+      if (key === "ArrowUp") return 38;
+      if (key === "ArrowRight") return 39;
+      if (key === "ArrowDown") return 40;
+      if (key === "Shift") return 16;
+      if (/^[a-z]$/i.test(key)) return key.toUpperCase().charCodeAt(0);
+      return 0;
+    }
+
+    function installInputListeners() {
+      if (removeInputListeners || typeof window === "undefined") return;
+      const handleDown = function handleDown(event) {
+        const code = resolveKeyCode(event);
+        if (code) pressedKeys.add(code);
+      };
+      const handleUp = function handleUp(event) {
+        const code = resolveKeyCode(event);
+        if (code) pressedKeys.delete(code);
+      };
+      const clearKeys = function clearKeys() {
+        pressedKeys.clear();
+      };
+      window.addEventListener("keydown", handleDown, true);
+      window.addEventListener("keyup", handleUp, true);
+      window.addEventListener("blur", clearKeys);
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", clearKeys);
+      }
+      removeInputListeners = function removeListeners() {
+        window.removeEventListener("keydown", handleDown, true);
+        window.removeEventListener("keyup", handleUp, true);
+        window.removeEventListener("blur", clearKeys);
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", clearKeys);
+        }
+        pressedKeys.clear();
+        removeInputListeners = null;
+      };
+    }
 
     function _rebuildObjectIndex() {
       _objectIndex.clear();
       for (let i = 0; i < gameObjects.length; i++) {
         _objectIndex.set(gameObjects[i].id, gameObjects[i]);
       }
+    }
+
+    function _normalizeLookupValue(value) {
+      return typeof value === "string" ? value.trim() : "";
+    }
+
+    function _findObjectByName(name) {
+      const lookup = _normalizeLookupValue(name);
+      if (!lookup) return null;
+      const lower = lookup.toLowerCase();
+      let caseInsensitiveMatch = null;
+      for (let i = 0; i < gameObjects.length; i++) {
+        const obj = gameObjects[i];
+        if (!obj) continue;
+        const meta = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
+        const fields = [meta.name, meta.prefabName];
+        for (let j = 0; j < fields.length; j++) {
+          const field = fields[j];
+          if (typeof field !== "string" || !field) continue;
+          if (field === lookup) return obj;
+          if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+        }
+      }
+      return caseInsensitiveMatch;
+    }
+
+    function _findObjectById(value) {
+      const lookup = _normalizeLookupValue(value);
+      if (!lookup) return null;
+      const exactId = _objectIndex.get(lookup);
+      if (exactId) return exactId;
+      const lower = lookup.toLowerCase();
+      let caseInsensitiveMatch = null;
+      for (let i = 0; i < gameObjects.length; i++) {
+        const obj = gameObjects[i];
+        if (!obj) continue;
+        const meta = obj.meta && typeof obj.meta === "object" ? obj.meta : {};
+        const fields = [meta.sourceObjectId, meta.prefabId];
+        for (let j = 0; j < fields.length; j++) {
+          const field = fields[j];
+          if (typeof field !== "string" || !field) continue;
+          if (field === lookup) return obj;
+          if (!caseInsensitiveMatch && field.toLowerCase() === lower) caseInsensitiveMatch = obj;
+        }
+        if (!caseInsensitiveMatch && typeof obj.id === "string" && obj.id.toLowerCase() === lower) {
+          caseInsensitiveMatch = obj;
+        }
+      }
+      return caseInsensitiveMatch;
+    }
+
+    function _findObjectsByType(type) {
+      const lookup = _normalizeLookupValue(type);
+      if (!lookup) return [];
+      const lower = lookup.toLowerCase();
+      return gameObjects.filter(function byType(obj) {
+        if (!obj || typeof obj.type !== "string") return false;
+        return obj.type === lookup || obj.type.toLowerCase() === lower;
+      });
+    }
+
+    function _findObjectByType(type) {
+      const matches = _findObjectsByType(type);
+      return matches.length > 0 ? matches[0] : null;
+    }
+
+    function _findObjectByLookup(value) {
+      const lookup = _normalizeLookupValue(value);
+      if (!lookup) return null;
+      return _findObjectByName(lookup) || _findObjectById(lookup) || _findObjectByType(lookup);
     }
 
     function loadProject(projectData) {
@@ -54,10 +182,13 @@
         project.objects = activeScene.objects;
       }
       worldSpace = adapters.projectToWorldSpace(createWorldSpace, project.world);
-      gameObjects = adapters.projectToGameObjects(GameObjectCtor, project.objects);
+      gameObjects = adapters.projectToGameObjects(GameObjectCtor, project.objects, project.prefabs || []);
       _rebuildObjectIndex();
       _engineApiDirty = true;
       animationClips = project.animations || [];
+      _clipIndex.clear();
+      for (const clip of animationClips) _clipIndex.set(clip.id, clip);
+      _animStates.clear();
       scripts = {};
       scriptInstances = [];
       audioService = createRuntimeAudioService(project.assets || [], gameObjects);
@@ -66,6 +197,22 @@
       if (Array.isArray(project.scripts)) {
         for (const script of project.scripts) {
           scripts[script.id] = script;
+        }
+      }
+
+      // Initialize animation states from Animator components
+      for (const obj of gameObjects) {
+        const components = obj.meta && obj.meta.components;
+        const animator = components && components.Animator;
+        if (animator && animator.clipId && _clipIndex.has(animator.clipId)) {
+          _animStates.set(obj.id, {
+            clipId: animator.clipId,
+            localTime: 0,
+            speed: 1,
+            playing: !!animator.autoplay,
+            paused: false,
+            frameIndex: null,
+          });
         }
       }
 
@@ -82,11 +229,11 @@
           if (boundScript.language === "css") {
             applyCssScript(boundScript);
           } else {
-            const instance = createScriptInstance(boundScript, obj);
+            const instance = createScriptInstance(boundScript, obj, legacyBinding.properties);
             if (instance) scriptInstances.push(instance);
           }
         }
-        
+
         // Handle array of bindings
         if (Array.isArray(bindings)) {
           for (const binding of bindings) {
@@ -95,7 +242,7 @@
               if (boundScript.language === "css") {
                 applyCssScript(boundScript);
               } else {
-                const instance = createScriptInstance(boundScript, obj);
+                const instance = createScriptInstance(boundScript, obj, binding.properties);
                 if (instance) scriptInstances.push(instance);
               }
             }
@@ -124,25 +271,29 @@
       cssStyleElements = new Map();
     }
 
-    function createScriptInstance(script, gameObject) {
+    function createScriptInstance(script, gameObject, bindingProps) {
       try {
         const sandbox = {
           self: gameObject,
           console: { log: console.log.bind(console), warn: console.warn.bind(console), error: console.error.bind(console) },
         };
 
-        // Parse script functions from source
-        const wrappedSource = `(function(self, console) {
+        // Parse script functions from source — props are available in the closure
+        const wrappedSource = `(function(self, props, console, keyIsDown, LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW, SPACE) {
           ${script.source}
           return { onInit: typeof onInit === 'function' ? onInit : null, onUpdate: typeof onUpdate === 'function' ? onUpdate : null };
         })`;
 
+        const props = bindingProps ? clone(bindingProps) : {};
         const factory = new Function("return " + wrappedSource)();
-        const hooks = factory(sandbox.self, sandbox.console);
+        const hooks = factory(sandbox.self, props, sandbox.console, function keyIsDown(code) {
+          return pressedKeys.has(Number(code) || 0);
+        }, 37, 39, 38, 40, 32);
         return {
           scriptId: script.id,
           gameObject: gameObject,
           hooks: hooks,
+          props: props,
         };
       } catch (err) {
         console.error("Script compile error (" + script.name + "):", err.message);
@@ -153,6 +304,7 @@
     function init() {
       running = true;
       elapsed = 0;
+      installInputListeners();
       if (audioService) audioService.autoplayFromComponents();
 
       const engine = createEngineApi();
@@ -171,9 +323,25 @@
       if (!running) return;
       elapsed += dt;
 
-      // Evaluate animations
+      // Evaluate per-object animations driven by Animator component
+      _animStates.forEach(function evalAnimState(state, objId) {
+        if (!state.playing || state.paused) return;
+        state.localTime += dt * state.speed;
+        var clip = _clipIndex.get(state.clipId);
+        if (!clip) return;
+        var duration = clip.duration || 1;
+        if (clip.loop) {
+          state.localTime = state.localTime % duration;
+        } else if (state.localTime >= duration) {
+          state.localTime = duration;
+          state.playing = false;
+        }
+        evaluateClipForObject(clip, state.localTime, objId);
+      });
+
+      // Evaluate unbound clips (clips whose tracks target objects without an Animator)
       for (const clip of animationClips) {
-        evaluateClip(clip, elapsed);
+        evaluateUnboundClip(clip, elapsed);
       }
 
       // Run script updates
@@ -189,19 +357,27 @@
       }
     }
 
-    function evaluateClip(clip, time) {
+    function evaluateClipForObject(clip, localTime, objId) {
+      if (!clip.tracks || clip.tracks.length === 0) return;
+      for (const track of clip.tracks) {
+        if (track.targetObjectId !== objId) continue;
+        const obj = _objectIndex.get(objId);
+        if (!obj || !track.keyframes || track.keyframes.length === 0) continue;
+        const value = sampleTrack(track, localTime);
+        if (value !== null) obj[track.property] = value;
+      }
+    }
+
+    function evaluateUnboundClip(clip, time) {
       if (!clip.tracks || clip.tracks.length === 0) return;
       const duration = clip.duration || 1;
       const localTime = clip.loop ? (time % duration) : Math.min(time, duration);
-
       for (const track of clip.tracks) {
+        if (_animStates.has(track.targetObjectId)) continue;
         const obj = _objectIndex.get(track.targetObjectId);
         if (!obj || !track.keyframes || track.keyframes.length === 0) continue;
-
         const value = sampleTrack(track, localTime);
-        if (value !== null) {
-          obj[track.property] = value;
-        }
+        if (value !== null) obj[track.property] = value;
       }
     }
 
@@ -225,7 +401,111 @@
     function stop() {
       running = false;
       if (audioService) audioService.destroy();
+      if (typeof removeInputListeners === "function") removeInputListeners();
       clearActiveCssStyles();
+    }
+
+    function _resolveObjId(target) {
+      if (!target) return null;
+      if (typeof target === "string") return target;
+      if (typeof target === "object" && target.id) return target.id;
+      return null;
+    }
+
+    function _ensureAnimState(objId) {
+      var state = _animStates.get(objId);
+      if (!state) {
+        state = { clipId: null, localTime: 0, speed: 1, playing: false, paused: false, frameIndex: null };
+        _animStates.set(objId, state);
+      }
+      return state;
+    }
+
+    function createAnimatorApi() {
+      return {
+        play: function animPlay(target, clipId) {
+          var objId = _resolveObjId(target);
+          if (!objId) return false;
+          var clip = _clipIndex.get(clipId);
+          if (!clip) return false;
+          var state = _ensureAnimState(objId);
+          state.clipId = clipId;
+          state.localTime = 0;
+          state.playing = true;
+          state.paused = false;
+          return true;
+        },
+        stop: function animStop(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var state = _animStates.get(objId);
+          if (state) { state.playing = false; state.paused = false; state.localTime = 0; }
+        },
+        pause: function animPause(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var state = _animStates.get(objId);
+          if (state && state.playing) state.paused = true;
+        },
+        resume: function animResume(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var state = _animStates.get(objId);
+          if (state && state.paused) state.paused = false;
+        },
+        setSpeed: function animSetSpeed(target, speed) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var state = _ensureAnimState(objId);
+          state.speed = Number.isFinite(speed) ? speed : 1;
+        },
+        isPlaying: function animIsPlaying(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return false;
+          var state = _animStates.get(objId);
+          return !!(state && state.playing && !state.paused);
+        },
+        getClipId: function animGetClipId(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return null;
+          var state = _animStates.get(objId);
+          return state ? state.clipId : null;
+        },
+        setFrame: function animSetFrame(target, index) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var obj = _objectIndex.get(objId);
+          if (!obj) return;
+          var idx = Math.max(0, Math.floor(Number(index) || 0));
+          obj._frameIndex = idx;
+        },
+        getFrame: function animGetFrame(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return 0;
+          var obj = _objectIndex.get(objId);
+          if (!obj) return 0;
+          return typeof obj._frameIndex === "number" ? obj._frameIndex : 0;
+        },
+        getFrameCount: function animGetFrameCount(target) {
+          var objId = _resolveObjId(target);
+          if (!objId) return 0;
+          var obj = _objectIndex.get(objId);
+          if (!obj) return 0;
+          var components = obj.meta && obj.meta.components;
+          var sprite = components && components.Sprite;
+          var frameIds = sprite && Array.isArray(sprite.frameAssetIds) ? sprite.frameAssetIds : [];
+          return frameIds.length > 0 ? frameIds.length : (sprite && sprite.assetId ? 1 : 0);
+        },
+        setFPS: function animSetFPS(target, fps) {
+          var objId = _resolveObjId(target);
+          if (!objId) return;
+          var obj = _objectIndex.get(objId);
+          if (!obj) return;
+          var components = obj.meta && obj.meta.components;
+          var sprite = components && components.Sprite;
+          if (sprite) sprite.fps = Number.isFinite(fps) ? fps : 8;
+        },
+      };
     }
 
     function createEngineApi() {
@@ -241,12 +521,22 @@
         sceneId: activeScene ? activeScene.id : (project && project.activeSceneId) || null,
         sceneName: activeScene ? activeScene.name : null,
         audio: audioService ? audioService.api : null,
-        findObject: function findObject(id) {
-          return _objectIndex.get(id) || null;
+        findObject: function findObject(value) {
+          return _findObjectByLookup(value);
+        },
+        findObjectById: function findObjectById(value) {
+          return _findObjectById(value);
         },
         findObjectsByType: function findObjectsByType(type) {
-          return gameObjects.filter(function byType(o) { return o.type === type; });
+          return _findObjectsByType(type);
         },
+        findObjectByType: function findObjectByType(type) {
+          return _findObjectByType(type);
+        },
+        keyIsDown: function runtimeKeyIsDown(code) {
+          return pressedKeys.has(Number(code) || 0);
+        },
+        animator: createAnimatorApi(),
       };
       _engineApiDirty = false;
       return _cachedEngineApi;

@@ -8,8 +8,19 @@
   const CURRENT_VERSION = 1;
   const DEFAULT_SCENE_ID = "scene_main";
   const DEFAULT_RENDER_MODE = "2d";
+  const LIGHTING_MODE_PIXEL = "pixel";
+  const LIGHTING_MODE_SOFT = "soft";
+  const LIGHTING_COLOR_PRESET_NONE = "none";
+  const LIGHTING_COLOR_PRESETS = new Set(["none", "warm", "cool", "noir", "neon", "sunset", "moonlight"]);
   const DEFAULT_SCENE_LIGHTING = {
     enabled: false,
+    mode: LIGHTING_MODE_PIXEL,
+    flicker: false,
+    volumetric: false,
+    fogBoost: 0,
+    dither: false,
+    vignette: 0,
+    colorPreset: LIGHTING_COLOR_PRESET_NONE,
     ambientColor: "#0b1220",
     ambientIntensity: 0.35,
     overlayOpacity: 0.82,
@@ -18,6 +29,13 @@
   };
   const DEFAULT_LIGHTING_MANAGER_COMPONENT = {
     enabled: false,
+    mode: LIGHTING_MODE_PIXEL,
+    flicker: false,
+    volumetric: false,
+    fogBoost: 0,
+    dither: false,
+    vignette: 0,
+    colorPreset: LIGHTING_COLOR_PRESET_NONE,
     ambientColor: "#0b1220",
     ambientIntensity: 0.35,
     overlayOpacity: 0.82,
@@ -53,10 +71,29 @@
     return Math.max(0, Math.min(1, n));
   }
 
+  function normalizeLightingMode(value, fallback) {
+    const mode = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (mode === LIGHTING_MODE_SOFT) return LIGHTING_MODE_SOFT;
+    if (mode === LIGHTING_MODE_PIXEL || mode === "crisp" || mode === "hard") return LIGHTING_MODE_PIXEL;
+    return fallback || LIGHTING_MODE_PIXEL;
+  }
+
+  function normalizeLightingColorPreset(value, fallback) {
+    const preset = typeof value === "string" ? value.trim().toLowerCase() : "";
+    return LIGHTING_COLOR_PRESETS.has(preset) ? preset : (fallback || LIGHTING_COLOR_PRESET_NONE);
+  }
+
   function normalizeSceneLighting(lighting) {
     const source = lighting && typeof lighting === "object" ? lighting : {};
     return {
       enabled: source.enabled === true,
+      mode: normalizeLightingMode(source.mode, DEFAULT_SCENE_LIGHTING.mode),
+      flicker: source.flicker === true,
+      volumetric: source.volumetric === true,
+      fogBoost: clamp01(source.fogBoost, DEFAULT_SCENE_LIGHTING.fogBoost),
+      dither: source.dither === true,
+      vignette: clamp01(source.vignette, DEFAULT_SCENE_LIGHTING.vignette),
+      colorPreset: normalizeLightingColorPreset(source.colorPreset, DEFAULT_SCENE_LIGHTING.colorPreset),
       ambientColor: typeof source.ambientColor === "string" && source.ambientColor ? source.ambientColor : DEFAULT_SCENE_LIGHTING.ambientColor,
       ambientIntensity: clamp01(source.ambientIntensity, DEFAULT_SCENE_LIGHTING.ambientIntensity),
       overlayOpacity: clamp01(source.overlayOpacity, DEFAULT_SCENE_LIGHTING.overlayOpacity),
@@ -69,6 +106,13 @@
     const source = component && typeof component === "object" ? component : {};
     return {
       enabled: source.enabled === true,
+      mode: normalizeLightingMode(source.mode, DEFAULT_LIGHTING_MANAGER_COMPONENT.mode),
+      flicker: source.flicker === true,
+      volumetric: source.volumetric === true,
+      fogBoost: clamp01(source.fogBoost, DEFAULT_LIGHTING_MANAGER_COMPONENT.fogBoost),
+      dither: source.dither === true,
+      vignette: clamp01(source.vignette, DEFAULT_LIGHTING_MANAGER_COMPONENT.vignette),
+      colorPreset: normalizeLightingColorPreset(source.colorPreset, DEFAULT_LIGHTING_MANAGER_COMPONENT.colorPreset),
       ambientColor: typeof source.ambientColor === "string" && source.ambientColor ? source.ambientColor : DEFAULT_LIGHTING_MANAGER_COMPONENT.ambientColor,
       ambientIntensity: clamp01(source.ambientIntensity, DEFAULT_LIGHTING_MANAGER_COMPONENT.ambientIntensity),
       overlayOpacity: clamp01(source.overlayOpacity, DEFAULT_LIGHTING_MANAGER_COMPONENT.overlayOpacity),
@@ -80,6 +124,12 @@
   function hasLightingManagerObject(objects) {
     return Array.isArray(objects) && objects.some(function hasManager(obj) {
       return obj && obj.components && obj.components.LightingManager;
+    });
+  }
+
+  function hasCameraObject(objects) {
+    return Array.isArray(objects) && objects.some(function hasCamera(obj) {
+      return obj && (obj.type === "camera" || (obj.components && obj.components.Camera));
     });
   }
 
@@ -106,6 +156,58 @@
     };
   }
 
+  function createSceneCameraObject(sceneId, world, options) {
+    const sourceWorld = world && typeof world === "object" ? world : createDefaultWorld(30, 20, null);
+    const cols = Number.isFinite(sourceWorld.cols) ? sourceWorld.cols : 30;
+    const rows = Number.isFinite(sourceWorld.rows) ? sourceWorld.rows : 20;
+    const offsetX = Number.isFinite(sourceWorld.offsetX) ? sourceWorld.offsetX : 0;
+    const offsetY = Number.isFinite(sourceWorld.offsetY) ? sourceWorld.offsetY : 0;
+    const centerX = Math.round((offsetX * 24) + (cols * 12));
+    const centerY = Math.round((offsetY * 24) + (rows * 12));
+    const opts = options || {};
+    return {
+      id: opts.id || "obj_" + (sceneId || DEFAULT_SCENE_ID) + "_camera",
+      name: opts.name || "Main Camera",
+      type: "camera",
+      parentId: null,
+      x: centerX,
+      y: centerY,
+      components: {
+        Transform: { x: centerX, y: centerY, rotation: 0, scaleX: 1, scaleY: 1 },
+        Camera: {
+          enabled: true,
+          targetObjectId: null,
+          speed: 8,
+          offsetX: 0,
+          offsetY: 0,
+          deadZoneWidth: 180,
+          deadZoneHeight: 120,
+          lookAheadX: 0,
+          lookAheadY: 0,
+          visibleMargin: 40,
+          followX: true,
+          followY: true,
+          clampToWorld: true,
+          maxSpeed: 2000,
+        },
+        Render: { layerId: "obj-main", visible: false, zIndex: 0 },
+        ScriptBinding: { scriptId: null },
+        ScriptBindings: [],
+      },
+    };
+  }
+
+  function ensureSceneObjects(sceneId, world, objects, lighting) {
+    const next = Array.isArray(objects) ? deepClone(objects) : [];
+    if (lighting && !hasLightingManagerObject(next)) {
+      next.unshift(createLightingManagerObject(sceneId, lighting));
+    }
+    if (!hasCameraObject(next)) {
+      next.unshift(createSceneCameraObject(sceneId, world));
+    }
+    return next;
+  }
+
   function createDefaultWorld(cols, rows, defaultCell) {
     const safeCols = cols || 30;
     const safeRows = rows || 20;
@@ -119,18 +221,73 @@
     };
   }
 
+  function setStarterWorldCell(world, cellX, cellY, value) {
+    if (!world || !Array.isArray(world.grid)) return;
+    const offsetX = Number.isFinite(world.offsetX) ? world.offsetX : 0;
+    const offsetY = Number.isFinite(world.offsetY) ? world.offsetY : 0;
+    const lx = cellX - offsetX;
+    const ly = cellY - offsetY;
+    if (ly < 0 || lx < 0 || ly >= world.grid.length) return;
+    if (!Array.isArray(world.grid[ly]) || lx >= world.grid[ly].length) return;
+    world.grid[ly][lx] = value;
+  }
+
+  function createBlankStarterWorld(world) {
+    const next = deepClone(world || {});
+    const cols = Number.isFinite(next.cols) ? next.cols : 30;
+    const rows = Number.isFinite(next.rows) ? next.rows : 20;
+    const offsetX = Number.isFinite(next.offsetX) ? next.offsetX : 0;
+    const offsetY = Number.isFinite(next.offsetY) ? next.offsetY : 0;
+    const centerCellX = offsetX + Math.floor(cols / 2);
+    const floorLocalY = Math.min(rows - 1, Math.max(1, rows - 4));
+    const floorCellY = offsetY + floorLocalY;
+
+    for (let cellX = centerCellX - 6; cellX <= centerCellX + 6; cellX += 1) {
+      setStarterWorldCell(next, cellX, floorCellY, "solid");
+    }
+    for (let cellX = centerCellX - 10; cellX <= centerCellX - 6; cellX += 1) {
+      setStarterWorldCell(next, cellX, floorCellY - 3, "solid");
+    }
+    for (let cellX = centerCellX + 5; cellX <= centerCellX + 9; cellX += 1) {
+      setStarterWorldCell(next, cellX, floorCellY - 5, "solid");
+    }
+
+    return next;
+  }
+
+  function createBlankStarterPlayer(world) {
+    const cols = Number.isFinite(world && world.cols) ? world.cols : 30;
+    const rows = Number.isFinite(world && world.rows) ? world.rows : 20;
+    const offsetX = Number.isFinite(world && world.offsetX) ? world.offsetX : 0;
+    const offsetY = Number.isFinite(world && world.offsetY) ? world.offsetY : 0;
+    const centerCellX = offsetX + Math.floor(cols / 2);
+    const floorLocalY = Math.min(rows - 1, Math.max(1, rows - 4));
+    const floorCellY = offsetY + floorLocalY;
+    const player = createGameObject("Player", (centerCellX * 24) - 14, (floorCellY * 24) - 36, {
+      type: "player",
+      color: "#f59e0b",
+    });
+    if (player.components && player.components.Sprite) {
+      player.components.Sprite.width = 28;
+      player.components.Sprite.height = 36;
+    }
+    if (player.components && player.components.Collider) {
+      player.components.Collider.width = 28;
+      player.components.Collider.height = 36;
+    }
+    return player;
+  }
+
   function createScene(id, name, world, objects, options) {
     const opts = options || {};
     const sceneId = id || DEFAULT_SCENE_ID;
-    const sceneObjects = Array.isArray(objects) ? deepClone(objects) : [];
-    if (opts.lighting && !hasLightingManagerObject(sceneObjects)) {
-      sceneObjects.unshift(createLightingManagerObject(sceneId, opts.lighting));
-    }
+    const sceneWorld = world || createDefaultWorld(30, 20, null);
+    const sceneObjects = ensureSceneObjects(sceneId, sceneWorld, objects, opts.lighting);
     return {
       id: sceneId,
       name: name || "Main Scene",
       renderMode: normalizeRenderMode(opts.renderMode, DEFAULT_RENDER_MODE),
-      world: world || createDefaultWorld(30, 20, null),
+      world: sceneWorld,
       objects: sceneObjects,
     };
   }
@@ -138,20 +295,21 @@
   function normalizeScene(scene, index, fallbackWorld, fallbackObjects) {
     const source = scene && typeof scene === "object" ? scene : {};
     const sceneId = source.id || (index === 0 ? DEFAULT_SCENE_ID : "scene_" + index);
-    const sceneObjects = Array.isArray(source.objects)
-      ? deepClone(source.objects)
-      : (Array.isArray(fallbackObjects) ? deepClone(fallbackObjects) : []);
-    if (source.lighting && !hasLightingManagerObject(sceneObjects)) {
-      sceneObjects.unshift(createLightingManagerObject(sceneId, source.lighting));
-    }
+    const sceneWorld = source.world && typeof source.world === "object"
+      ? source.world
+      : (fallbackWorld && typeof fallbackWorld === "object" ? fallbackWorld : createDefaultWorld(30, 20, null));
+    const sceneObjects = ensureSceneObjects(
+      sceneId,
+      sceneWorld,
+      Array.isArray(source.objects) ? source.objects : fallbackObjects,
+      source.lighting
+    );
     const normalized = {
       ...deepClone(source),
       id: sceneId,
       name: source.name || (index === 0 ? "Main Scene" : "Scene " + (index + 1)),
       renderMode: normalizeRenderMode(source.renderMode, DEFAULT_RENDER_MODE),
-      world: source.world && typeof source.world === "object"
-        ? source.world
-        : (fallbackWorld && typeof fallbackWorld === "object" ? fallbackWorld : createDefaultWorld(30, 20, null)),
+      world: sceneWorld,
       objects: sceneObjects,
     };
     delete normalized.lighting;
@@ -209,8 +367,8 @@
 
   function createDefaultProject(options) {
     const opts = options || {};
-    const defaultWorld = createDefaultWorld(opts.cols || 30, opts.rows || 20, opts.defaultCell);
-    const defaultObjects = [];
+    const defaultWorld = createBlankStarterWorld(createDefaultWorld(opts.cols || 30, opts.rows || 20, opts.defaultCell));
+    const defaultObjects = [createBlankStarterPlayer(defaultWorld)];
     const defaultRenderMode = normalizeRenderMode(opts.renderMode, DEFAULT_RENDER_MODE);
     const defaultScene = createScene(opts.sceneId || DEFAULT_SCENE_ID, opts.sceneName || "Main Scene", defaultWorld, defaultObjects, {
       renderMode: defaultRenderMode,

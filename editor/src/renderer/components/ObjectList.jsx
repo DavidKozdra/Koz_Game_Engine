@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import Modal from './Modal.jsx';
 import Icon from './Icon.jsx';
-
-const PAGE_SIZE = 24;
+import { SearchBox, navigateCards } from './LibraryControls.jsx';
+import { AssetThumbnail } from './AssetPicker.jsx';
+import ImageAssetPreview from './ImageAssetPreview.jsx';
 
 function byName(a, b) {
   return String(a.name || a.id).localeCompare(String(b.name || b.id));
@@ -52,9 +53,9 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
   const [query, setQuery] = useState('');
   const [hierarchyFilter, setHierarchyFilter] = useState('');
   const [pickerTab, setPickerTab] = useState('custom');
-  const [page, setPage] = useState(1);
   const [dragOverId, setDragOverId] = useState(null);
-  const imageAssetById = useMemo(() => new Map(((project && project.assets) || []).map((a) => [a.id, a])), [project]);
+  const [dragging, setDragging] = useState(false);
+  const imageAssetById = useMemo(() => new Map((project.assets || []).map(a => [a.id, a])), [project.assets]);
 
   const objectById = useMemo(() => new Map(objects.map((o) => [o.id, o])), [objects]);
   const hierarchyRoots = useMemo(() => {
@@ -82,17 +83,10 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
       name: cls.name || cls.baseType || cls.id,
       type: cls.baseType || 'generic',
       payload: { kind: 'class', baseType: cls.baseType || 'generic', name: cls.name || 'Object' },
-      preview: null,
     }));
     const prefabTemplates = prefabs.map((prefab) => {
-      const obj = prefab.object || null;
+      const obj = prefab.baseObject || prefab.object || null;
       const type = (obj && obj.type) || 'generic';
-      const sprite = obj && obj.components && obj.components.Sprite;
-      const asset = sprite && sprite.assetId ? imageAssetById.get(sprite.assetId) : null;
-      const preview = asset && (asset.previewUrl || asset.url || asset.src) ? (asset.previewUrl || asset.url || asset.src) : null;
-      const spriteColor = sprite && sprite.color ? sprite.color : null;
-      const spriteW = sprite && Number.isFinite(sprite.width) ? sprite.width : 32;
-      const spriteH = sprite && Number.isFinite(sprite.height) ? sprite.height : 32;
       return {
         id: `prefab:${prefab.id}`,
         group: type === 'camera' ? 'camera' : 'prefab',
@@ -100,29 +94,26 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
         name: prefab.name || 'Prefab',
         type,
         payload: { kind: 'prefab', prefab },
-        preview,
-        spriteColor,
-        spriteW,
-        spriteH,
       };
     });
     return [...classTemplates, ...prefabTemplates];
-  }, [classes, prefabs, imageAssetById]);
+  }, [classes, prefabs]);
 
   const filteredTemplates = useMemo(() => {
     const q = query.trim().toLowerCase();
     return templates.filter((t) => {
-      if (pickerTab === 'custom' && t.group !== 'custom') return false;
-      if (pickerTab === 'prefab' && t.group !== 'prefab') return false;
-      if (pickerTab === 'camera' && t.group !== 'camera') return false;
+      if (pickerTab !== t.group) return false;
       if (!q) return true;
       return t.name.toLowerCase().includes(q) || String(t.type).toLowerCase().includes(q);
     });
   }, [templates, pickerTab, query]);
 
-  const pageCount = Math.max(1, Math.ceil(filteredTemplates.length / PAGE_SIZE));
-  const clampedPage = Math.min(page, pageCount);
-  const visibleTemplates = filteredTemplates.slice((clampedPage - 1) * PAGE_SIZE, clampedPage * PAGE_SIZE);
+  function addTemplate(template) {
+    onAddObject(template.payload);
+    setPickerOpen(false);
+    setQuery('');
+    setHierarchyFilter('');
+  }
 
   function handleSelectClick(e, id) {
     if (e.shiftKey || e.metaKey || e.ctrlKey) {
@@ -137,16 +128,16 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
     const children = hierarchyRoots.childMap.get(obj.id) || [];
     const sprite = obj.components && obj.components.Sprite;
     const nodeAsset = sprite && sprite.assetId ? imageAssetById.get(sprite.assetId) : null;
-    const nodePreview = nodeAsset && (nodeAsset.previewUrl || nodeAsset.url || nodeAsset.src);
+    const type = getObjectType(obj);
     const nodeColor = sprite && sprite.color;
     return (
       <React.Fragment key={obj.id}>
         <div
           className={`object-list-item ${selected ? 'selected' : ''}`}
-          onClick={(e) => handleSelectClick(e, obj.id)}
           style={{ paddingLeft: 8 + depth * 16, borderLeft: dragOverId === obj.id ? '3px solid var(--accent)' : '3px solid transparent' }}
           draggable
-          onDragStart={(e) => { e.dataTransfer.setData('application/koz-object-id', obj.id); e.dataTransfer.effectAllowed = 'move'; }}
+          onDragEnd={() => { setDragging(false); setDragOverId(null); }}
+          onDragStart={(e) => { setDragging(true); e.dataTransfer.setData('application/koz-object-id', obj.id); e.dataTransfer.effectAllowed = 'move'; }}
           onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setDragOverId(obj.id); }}
           onDragLeave={() => setDragOverId(null)}
           onDrop={(e) => {
@@ -158,30 +149,28 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
             }
           }}
         >
-          <span style={{ fontSize: 12, display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-            {nodePreview ? (
-              <img src={nodePreview} alt="" style={{ width: 16, height: 16, objectFit: 'contain', borderRadius: 2 }} />
-            ) : nodeColor ? (
-              <span style={{ display: 'inline-block', width: 14, height: 14, background: nodeColor, borderRadius: 2, flexShrink: 0 }} />
-            ) : (
-              objectTypeIcon(getObjectType(obj), 14)
-            )}
-            <span>{obj.name || obj.id}</span>
-          </span>
-          <span style={{ display: 'inline-flex', gap: 2 }}>
+          <button type="button" className="object-link" onClick={e => handleSelectClick(e, obj.id)}
+            title={obj.name || obj.id} aria-pressed={selected}>
+            {nodeAsset ? (
+              <span className="object-thumb"><ImageAssetPreview asset={nodeAsset} assetById={imageAssetById} /></span>
+            ) : nodeColor && type === 'generic' ? (
+              <span className="object-swatch" style={{ background: nodeColor }} />
+            ) : objectTypeIcon(type, 16)}
+            <span className="truncate">{obj.name || obj.id}</span>
+          </button>
+          <span className="object-actions">
             {onDuplicateObject && (
               <button
-                className="btn btn-sm"
+                className="tool-button"
                 onClick={(e) => { e.stopPropagation(); onDuplicateObject(obj.id); }}
                 title="Duplicate (Ctrl+D)"
-                style={{ fontSize: 10, padding: '0 3px' }}
                 aria-label={`Duplicate ${obj.name || obj.id}`}
               >
                 <Icon name="duplicate" />
               </button>
             )}
             <button
-              className="btn btn-sm btn-danger"
+              className="tool-button remove-object"
               onClick={(e) => { e.stopPropagation(); onRemoveObject(obj.id); }}
               title="Delete"
               aria-label={`Delete ${obj.name || obj.id}`}
@@ -206,25 +195,17 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
     return children.some(hasMatchingDescendant);
   }
 
+  const roots = hierarchyRoots.roots.filter(hasMatchingDescendant);
   return (
-    <div className="panel-section" style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-      <h3>Scene Hierarchy</h3>
-      <div style={{ marginBottom: 6, display: 'flex', gap: 6 }}>
-        <button className="btn btn-sm" onClick={() => setPickerOpen(true)} aria-label="Open add object picker"><Icon name="add" />Add Object</button>
-        <button className="btn btn-sm" onClick={onAddCameraObject} aria-label="Add camera object"><Icon name="camera" />Camera</button>
+    <div className="hierarchy">
+      <div className="hierarchy-bar">
+        <h2>Hierarchy</h2><span className="panel-count">{objects.length}</span>
+        <button className="tool-button" onClick={onAddCameraObject} aria-label="Add camera object" title="Add camera"><Icon name="camera" size={16} /></button>
+        <button className="tool-button" onClick={() => setPickerOpen(true)} aria-label="Open add object picker" title="Add object"><Icon name="add" size={17} /></button>
       </div>
-      {objects.length > 5 && (
-        <input
-          type="text"
-          value={hierarchyFilter}
-          onChange={(e) => setHierarchyFilter(e.target.value)}
-          placeholder={`Filter ${objects.length} objects...`}
-          style={{ width: '100%', padding: '4px 8px', marginBottom: 6, background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, fontSize: 11 }}
-        />
-      )}
-      <div style={{ display: 'grid', gap: 3 }}>
-        <div
-          style={{ fontSize: 11, color: 'var(--text-muted)', padding: '4px 8px', border: dragOverId === '__root__' ? '1px solid var(--accent)' : '1px solid var(--border)', borderRadius: 4, background: '#0b1220' }}
+      <SearchBox placeholder="Find objects" value={hierarchyFilter} onChange={setHierarchyFilter} />
+      <div className="hierarchy-tree">
+        <div hidden={!dragging} className={`root-drop${dragOverId === '__root__' ? ' active' : ''}`}
           onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setDragOverId('__root__'); }}
           onDragLeave={() => setDragOverId(null)}
           onDrop={(e) => {
@@ -236,86 +217,41 @@ export default function ObjectList({ project, editorState, onSelectObject, onAdd
             }
           }}
         >
-          World Grid (drop here for root)
+          Drop here to move to root
         </div>
-        {objects.length === 0 && (
-          <div style={{ color: 'var(--text-muted)', fontSize: 11, padding: '4px 0' }}>No objects yet</div>
-        )}
-        {hierarchyRoots.roots.filter(hasMatchingDescendant).map((obj) => renderNode(obj, 0))}
+        {!roots.length && <p className="detail-muted">{objects.length ? 'No matching objects' : 'No objects yet'}</p>}
+        {roots.map(obj => renderNode(obj, 0))}
       </div>
-      <Modal open={pickerOpen} title="Add Object" onClose={() => setPickerOpen(false)} maxWidth={980} minWidth={700}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {[
-              { id: 'custom', label: 'Custom' },
-              { id: 'prefab', label: 'All Prefabs' },
-              { id: 'camera', label: 'Cameras' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                className={`btn btn-sm ${pickerTab === tab.id ? 'active' : ''}`}
-                onClick={() => { setPickerTab(tab.id); setPage(1); }}
-              >
-                {tab.label}
+      <Modal open={pickerOpen} title="Add object" onClose={() => setPickerOpen(false)} maxWidth={790}>
+        <div className="picker-tools object-picker-tools">
+          <div className="library-filters" role="group" aria-label="Object type">
+            {[['custom', 'Classes'], ['prefab', 'Prefabs'], ['camera', 'Cameras']].map(([id, label]) => (
+              <button key={id} aria-pressed={pickerTab === id} onClick={() => setPickerTab(id)}>{label}</button>
+            ))}
+          </div>
+          <SearchBox value={query} onChange={setQuery} placeholder="Search templates" autoFocus
+            onEnter={() => filteredTemplates.length === 1 && addTemplate(filteredTemplates[0])} />
+        </div>
+        <div className="picker-results">
+          {!filteredTemplates.length && <div className="empty-results">
+            {query ? 'No matching templates.' : 'No templates in this category.'}
+          </div>}
+          <div className="entry-grid asset-grid grid" onKeyDown={navigateCards}>
+            {filteredTemplates.map(template => (
+              <button type="button" key={template.id} className="entry asset-entry" data-entry
+                aria-label={'Add ' + template.name} onClick={() => addTemplate(template)}>
+                {template.kind === 'prefab'
+                  ? <AssetThumbnail asset={{ ...template.payload.prefab, kind: 'prefab' }} assetById={imageAssetById} />
+                  : <span className="asset-thumb">{objectTypeIcon(template.type, 36)}</span>}
+                <span className="entry-caption">
+                  <span className="entry-copy">
+                    <strong className="truncate" title={template.name}>{template.name}</strong>
+                    <small className="truncate">{template.type.replaceAll('_', ' ')}</small>
+                  </span>
+                  <Icon name="add" />
+                </span>
               </button>
             ))}
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => { setQuery(e.target.value); setPage(1); }}
-              placeholder={`Search ${templates.length} templates...`}
-              style={{ flex: 1, minWidth: 220, padding: '9px 12px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-            />
-            <button className="btn btn-sm" onClick={() => setQuery('')} disabled={!query}>Clear</button>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {filteredTemplates.length} result{filteredTemplates.length === 1 ? '' : 's'} • Page {clampedPage}/{pageCount}
-          </div>
-          <div style={{ maxHeight: '56vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: '#0b1220' }}>
-            {visibleTemplates.length === 0 && (
-              <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>No templates match.</div>
-            )}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 10 }}>
-              {visibleTemplates.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => { onAddObject(tpl.payload); setPickerOpen(false); }}
-                  style={{
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    background: '#111827',
-                    color: 'var(--text)',
-                    padding: 8,
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                  }}
-                >
-                  <div style={{ height: 94, background: '#1f2937', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 7, overflow: 'hidden' }}>
-                    {tpl.preview ? (
-                      <img src={tpl.preview} alt={tpl.name} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} />
-                    ) : tpl.spriteColor ? (
-                      <div style={{
-                        width: Math.min(tpl.spriteW || 32, 80),
-                        height: Math.min(tpl.spriteH || 32, 80),
-                        background: tpl.spriteColor,
-                        borderRadius: 3,
-                      }} />
-                    ) : (
-                      objectTypeIcon(tpl.type || 'generic', 36)
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tpl.name}</div>
-                  <div style={{ fontSize: 10, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: 0.4 }}>
-                    {tpl.kind} {tpl.type ? `- ${tpl.type}` : ''}
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <button className="btn btn-sm" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={clampedPage <= 1}>Prev</button>
-            <button className="btn btn-sm" onClick={() => setPage((p) => Math.min(pageCount, p + 1))} disabled={clampedPage >= pageCount}>Next</button>
           </div>
         </div>
       </Modal>
