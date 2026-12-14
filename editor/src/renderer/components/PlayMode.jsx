@@ -1292,11 +1292,13 @@ export function usePlayMode(project, onLog) {
 
   // Key tracking
   useEffect(() => {
+    if (!isPlaying) return;
     const gameKeys = new Set([16, 32, 37, 38, 39, 40, 65, 68, 69, 83, 87]);
     const handleDown = (e) => {
+      if (e.ctrlKey || e.metaKey || isEditableTarget(e.target) || e.target.closest?.('dialog')) return;
       const code = resolvePlayKeyCode(e);
       if (code) keysRef.current.add(code);
-      if (gameKeys.has(code) && !isEditableTarget(e.target)) e.preventDefault();
+      if (gameKeys.has(code)) e.preventDefault();
     };
     const handleUp = (e) => {
       const code = resolvePlayKeyCode(e);
@@ -1304,9 +1306,9 @@ export function usePlayMode(project, onLog) {
       if (gameKeys.has(code) && !isEditableTarget(e.target)) e.preventDefault();
     };
     const clearKeys = () => keysRef.current.clear();
-    const focusCanvas = () => {
+    const focusCanvas = (event) => {
       const canvas = canvasRef.current;
-      if (!canvas || typeof canvas.focus !== 'function') return;
+      if (!canvas || event.target !== canvas) return;
       try {
         canvas.focus({ preventScroll: true });
       } catch (_err) {
@@ -1319,13 +1321,14 @@ export function usePlayMode(project, onLog) {
     document.addEventListener('visibilitychange', clearKeys);
     window.addEventListener('pointerdown', focusCanvas);
     return () => {
+      clearKeys();
       window.removeEventListener('keydown', handleDown);
       window.removeEventListener('keyup', handleUp);
       window.removeEventListener('blur', clearKeys);
       document.removeEventListener('visibilitychange', clearKeys);
       window.removeEventListener('pointerdown', focusCanvas);
     };
-  }, []);
+  }, [isPlaying]);
 
   useEffect(() => {
     const state = stateRef.current;

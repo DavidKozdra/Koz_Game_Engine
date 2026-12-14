@@ -1,76 +1,33 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { resolveImageAssetRenderInfo } from '../lib/imageAssets.js';
+import Icon from './Icon.jsx';
 
-function imageSrc(asset) {
-  return asset && (asset.previewUrl || asset.url || asset.src) ? (asset.previewUrl || asset.url || asset.src) : null;
-}
+export default function ImageAssetPreview({ asset, assetById, onSize }) {
+  const [size, setSize] = useState(null);
+  const [failed, setFailed] = useState(null);
+  const { src, frameRect: frame, sourceAsset } = resolveImageAssetRenderInfo(assetById, asset) || {};
+  if (!src || src === failed) return <span className="missing-preview"><Icon name="image" />Unavailable</span>;
+  const width = sourceAsset?.width || size?.width;
+  const height = sourceAsset?.height || size?.height;
 
-function hasValidFrameRect(asset) {
-  const rect = asset && asset.frameRect;
-  return !!(
-    rect
-    && Number.isFinite(rect.x)
-    && Number.isFinite(rect.y)
-    && Number.isFinite(rect.w)
-    && Number.isFinite(rect.h)
-    && rect.w > 0
-    && rect.h > 0
-  );
-}
-
-export default function ImageAssetPreview({
-  asset,
-  assetById,
-  alt = '',
-  fit = 'cover',
-  style,
-  imageStyle,
-  fallback = null,
-}) {
-  const sourceAsset = asset && asset.sourceAssetId && assetById ? assetById.get(asset.sourceAssetId) : null;
-  const src = imageSrc(sourceAsset || asset);
-  const canCrop = !!(
-    sourceAsset
-    && hasValidFrameRect(asset)
-    && Number.isFinite(sourceAsset.width)
-    && Number.isFinite(sourceAsset.height)
-    && sourceAsset.width > 0
-    && sourceAsset.height > 0
-  );
-
+  // Fit the frame, not the whole sheet, and clip adjacent cells even if the
+  // thumbnail has a very different aspect ratio from the frame.
+  if (frame && width && height) {
+    return (
+      <svg className="image-preview" viewBox={`0 0 ${frame.w} ${frame.h}`} aria-hidden="true">
+        <svg width={frame.w} height={frame.h} overflow="hidden">
+          <image href={src} x={-frame.x} y={-frame.y} width={width} height={height} onError={() => setFailed(src)} />
+        </svg>
+      </svg>
+    );
+  }
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', ...style }}>
-      {!src && fallback}
-      {src && canCrop && (
-        <img
-          src={src}
-          alt={alt}
-          style={{
-            position: 'absolute',
-            left: `${-((asset.frameRect.x / asset.frameRect.w) * 100)}%`,
-            top: `${-((asset.frameRect.y / asset.frameRect.h) * 100)}%`,
-            width: `${(sourceAsset.width / asset.frameRect.w) * 100}%`,
-            height: `${(sourceAsset.height / asset.frameRect.h) * 100}%`,
-            maxWidth: 'none',
-            objectFit: 'fill',
-            pointerEvents: 'none',
-            ...imageStyle,
-          }}
-        />
-      )}
-      {src && !canCrop && (
-        <img
-          src={src}
-          alt={alt}
-          style={{
-            width: '100%',
-            height: '100%',
-            objectFit: fit,
-            display: 'block',
-            pointerEvents: 'none',
-            ...imageStyle,
-          }}
-        />
-      )}
-    </div>
+    <img className="image-preview" loading="lazy" src={src} alt="" draggable={false}
+      onError={() => setFailed(src)}
+      onLoad={event => {
+        const { naturalWidth: w, naturalHeight: h } = event.currentTarget;
+        if (frame) setSize({ width: w, height: h });
+        onSize?.(`${frame?.w || w} × ${frame?.h || h}`);
+      }} />
   );
 }

@@ -3,7 +3,8 @@
 # Extract privately so FUSE isn't required and a previous build can't be reused.
 set -euo pipefail
 
-if [[ $# -gt 0 ]]; then
+# A leading option belongs to the newest editor build, e.g. --user-data-dir.
+if [[ $# -gt 0 && $1 != -* ]]; then
   image=$1
   shift
 else

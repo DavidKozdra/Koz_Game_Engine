@@ -1,148 +1,103 @@
 import React from 'react';
+import KozLogo from './KozLogo.jsx';
 import Icon from './Icon.jsx';
+import { Popover } from './LibraryControls.jsx';
 
+const WORKSPACES = [
+  ['world', 'World'], ['scenes', 'Scenes'], ['assets', 'Assets'], ['scripts', 'Scripts'], ['settings', 'Settings'],
+];
 const TOOLS = [
-  { id: 'brush', label: 'Brush', key: 'B', icon: 'brush' },
-  { id: 'fill', label: 'Fill', key: 'F', icon: 'fill' },
-  { id: 'erase', label: 'Erase', key: 'E', icon: 'erase' },
-  { id: 'select', label: 'Select', key: 'V', icon: 'select' },
-  { id: 'worldMove', label: 'World', key: 'G', icon: 'world' },
-  { id: 'place', label: 'Place', key: 'P', icon: 'place' },
+  ['select', 'Select', 'V'], ['brush', 'Brush', 'B'], ['fill', 'Fill', 'F'],
+  ['erase', 'Erase', 'X'], ['worldMove', 'World', 'G', 'move'], ['place', 'Place', 'P'],
 ];
 
-const GIZMO_MODES = [
-  { id: 'move', label: 'Move', key: 'W', icon: 'move' },
-  { id: 'rotate', label: 'Rotate', key: 'E', icon: 'rotate' },
-  { id: 'scale', label: 'Scale', key: 'R', icon: 'scale' },
-];
-
-export default function Toolbar({ project, editorState, isPlaying, onToolChange, onBrushChange, onGizmoModeChange, onUndo, onRedo, onNewProject, onSaveProject, onSaveAsProject, onLoadProject, onExport, onPlayToggle, undoCount, redoCount, onAlignObjects }) {
-  const cellTypes = (project && project.cellTypes) || [];
-  const gizmoMode = editorState.gizmoMode || 'move';
-  const showGizmoTools = editorState.activeTool === 'select';
-  const hasMultiSelection = Array.isArray(editorState.selectedObjectIds) && editorState.selectedObjectIds.length > 1;
+export default function Toolbar({ project, mainTab, onChangeTab, isPlaying, onUndo, onRedo, onNewProject, onSaveProject,
+  onSaveAsProject, onLoadProject, onExport, onPlayToggle, undoCount, redoCount }) {
+  const actions = [
+    ['folder', 'Project hub', onNewProject], ['load', 'Load project', onLoadProject],
+    ['save', 'Save project', onSaveProject], ['saveAs', 'Save project as', onSaveAsProject],
+  ];
   return (
-    <div className="editor-toolbar">
-      <div className="toolbar-group">
-        <button className="btn btn-sm" onClick={onNewProject} title="New Project" aria-label="New project">
-          <Icon name="new" />
-          New
+    <header className="editor-toolbar">
+      <div className="app-tools">
+        <Popover className="project-menu" label="Project menu" trigger={<>
+          <KozLogo />
+          <span className="project-name" title={project.meta.name}>{project.meta.name || 'Untitled'}</span>
+        </>}>
+          {close => actions.map(([icon, label, run]) => (
+            <button key={icon} onClick={() => { close(); run(); }}><Icon name={icon} />{label}</button>
+          ))}
+        </Popover>
+        <div className="tool-group file-tools">
+          <button className="tool-button" onClick={onSaveProject} title="Save project (Ctrl+S)" aria-label="Save project"><Icon name="save" size={16} /></button>
+          <button className="tool-button" title="Undo (Ctrl+Z)" aria-label="Undo" onClick={onUndo} disabled={!undoCount || isPlaying}><Icon name="undo" size={16} /></button>
+          <button className="tool-button" title="Redo (Ctrl+Y)" aria-label="Redo" onClick={onRedo} disabled={!redoCount || isPlaying}><Icon name="redo" size={16} /></button>
+        </div>
+      </div>
+      <nav className="main-tabs" aria-label="Editor workspaces">
+        {WORKSPACES.map(([id, label]) => (
+          <button key={id} className={`main-tab${mainTab === id ? ' active' : ''}`}
+            title={label} aria-label={label} aria-current={mainTab === id ? 'page' : undefined}
+            disabled={isPlaying && id !== 'world'} onClick={() => onChangeTab(id)}>
+            <Icon name={id} size={16} /><span>{label}</span>
+          </button>
+        ))}
+      </nav>
+      <div className="app-actions">
+        <button className={`action ${isPlaying ? 'destructive' : 'primary'}`} title="Play / Stop (F5)"
+          aria-label={isPlaying ? 'Stop play mode' : 'Start play mode'} onClick={onPlayToggle}>
+          <Icon name={isPlaying ? 'stop' : 'play'} size={16} /><span>{isPlaying ? 'Stop' : 'Play'}</span>
         </button>
-        <button className="btn btn-sm" onClick={onSaveProject} title="Save (Ctrl+S)" aria-label="Save project">
-          <Icon name="save" />
-          Save
-        </button>
-        <button className="btn btn-sm" onClick={onSaveAsProject} title="Save As (Ctrl+Shift+S)" aria-label="Save project as">
-          <Icon name="saveAs" />
-          Save As
-        </button>
-        <button className="btn btn-sm" onClick={onLoadProject} title="Load Project" aria-label="Load project">
-          <Icon name="load" />
-          Load
+        <button className="action" onClick={onExport} title="Export project" aria-label="Export project">
+          <Icon name="export" size={16} /><span>Export</span>
         </button>
       </div>
+    </header>
+  );
+}
 
-      <div className="toolbar-group">
-        {TOOLS.map(tool => (
-          <button key={tool.id}
-            className={`btn btn-sm ${editorState.activeTool === tool.id ? 'active' : ''}`}
-            onClick={() => onToolChange(tool.id)}
-            title={`${tool.label} (${tool.key})`}
-            disabled={isPlaying}
-            aria-label={`${tool.label} tool (${tool.key})`}
-          >
-            <Icon name={tool.icon} />
-            {tool.label}
+export function WorldToolbar({ project, editorState, updateEditor, onAlignObjects, onFrame, onToggleGrid }) {
+  const { activeTool, gizmoMode, gridVisible, showColliders, snapToGrid, selectedObjectIds = [] } = editorState;
+  return (
+    <div className="world-toolbar" role="toolbar" aria-label="World tools">
+      <div className="tool-group">
+        {TOOLS.map(([id, label, key, icon]) => (
+          <button className="tool-button" key={id} onClick={() => updateEditor({ activeTool: id })}
+            aria-pressed={activeTool === id} aria-label={`${label} tool (${key})`} title={`${label} (${key})`}>
+            <Icon name={icon || id} size={16} /><span>{label}</span>
           </button>
         ))}
       </div>
-
-      {showGizmoTools && (
-        <div className="toolbar-group">
-          {GIZMO_MODES.map(mode => (
-            <button key={mode.id}
-              className={`btn btn-sm ${gizmoMode === mode.id ? 'active' : ''}`}
-              onClick={() => onGizmoModeChange && onGizmoModeChange(mode.id)}
-              title={`${mode.label} (${mode.key})`}
-              disabled={isPlaying}
-              style={gizmoMode === mode.id ? { background: mode.id === 'move' ? '#facc15' : mode.id === 'rotate' ? '#a78bfa' : '#3b82f6', color: '#0f172a', borderColor: 'transparent', fontWeight: 600 } : undefined}
-              aria-label={`${mode.label} gizmo mode (${mode.key})`}
-            >
-              <Icon name={mode.icon} />
-              {mode.label}
+      {activeTool === 'select' && (
+        <div className="tool-group">
+          {['move', 'rotate', 'scale'].map((mode, i) => (
+            <button className="tool-button" key={mode} aria-pressed={gizmoMode === mode}
+              title={`${mode} gizmo (${'WER'[i]})`} onClick={() => updateEditor({ gizmoMode: mode })}><Icon name={mode} size={16} /></button>
+          ))}
+        </div>
+      )}
+      {activeTool === 'select' && selectedObjectIds.length > 1 && (
+        <div className="tool-group">
+          {['left', 'centerH', 'right', 'top', 'centerV', 'bottom'].map(dir => (
+            <button className="tool-button" key={dir} title={`Align ${dir}`} onClick={() => onAlignObjects(dir)}>
+              <Icon name={`align${dir[0].toUpperCase()}${dir.slice(1)}`} />
             </button>
           ))}
         </div>
       )}
-
-      <div className="toolbar-group">
-        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>Cell:</label>
-        <select value={editorState.brushValue}
-          onChange={(e) => onBrushChange(e.target.value)}
-          disabled={isPlaying}
-          style={{ padding: '2px 4px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 3, fontSize: 11 }}>
-          {cellTypes.map(t => (
-            <option key={t.id} value={t.id}>{t.name}</option>
-          ))}
+      {['brush', 'fill'].includes(activeTool) && (
+        <select aria-label="Cell type" value={editorState.brushValue} onChange={event => updateEditor({ brushValue: event.target.value })}>
+          {project.cellTypes.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}
         </select>
-      </div>
-
-      {showGizmoTools && hasMultiSelection && onAlignObjects && (
-        <div className="toolbar-group">
-          <button className="btn btn-sm" onClick={() => onAlignObjects('left')} title="Align Left" aria-label="Align left" disabled={isPlaying}><Icon name="alignLeft" />Left</button>
-          <button className="btn btn-sm" onClick={() => onAlignObjects('centerH')} title="Align Center Horizontally" aria-label="Align center horizontally" disabled={isPlaying}><Icon name="alignCenterH" />Center H</button>
-          <button className="btn btn-sm" onClick={() => onAlignObjects('right')} title="Align Right" aria-label="Align right" disabled={isPlaying}><Icon name="alignRight" />Right</button>
-          <button className="btn btn-sm" onClick={() => onAlignObjects('top')} title="Align Top" aria-label="Align top" disabled={isPlaying}><Icon name="alignTop" />Top</button>
-          <button className="btn btn-sm" onClick={() => onAlignObjects('centerV')} title="Align Center Vertically" aria-label="Align center vertically" disabled={isPlaying}><Icon name="alignCenterV" />Center V</button>
-          <button className="btn btn-sm" onClick={() => onAlignObjects('bottom')} title="Align Bottom" aria-label="Align bottom" disabled={isPlaying}><Icon name="alignBottom" />Bottom</button>
-        </div>
       )}
-
-      <div className="toolbar-group">
-        <button
-          className={`btn btn-sm ${editorState.snapToGrid ? 'active' : ''}`}
-          onClick={() => onToolChange && onGizmoModeChange && onGizmoModeChange(editorState.gizmoMode || 'move', !editorState.snapToGrid)}
-          title="Snap to Grid (toggle)"
-          disabled={isPlaying}
-          style={editorState.snapToGrid ? { background: '#22c55e', color: '#0f172a', borderColor: 'transparent' } : undefined}
-          aria-label="Toggle snap to grid"
-        >
-          <Icon name="snap" />
-          Snap
-        </button>
-      </div>
-
-      <div className="toolbar-group">
-        <button
-          className={`btn btn-sm ${editorState.showColliders ? 'active' : ''}`}
-          onClick={() => onGizmoModeChange && onGizmoModeChange(editorState.gizmoMode || 'move', editorState.snapToGrid, !editorState.showColliders)}
-          title="Show Collider Bounds (C)"
-          disabled={isPlaying}
-          style={editorState.showColliders ? { background: '#22d3ee', color: '#0f172a', borderColor: 'transparent' } : undefined}
-          aria-label="Toggle collider bounds visibility"
-        >
-          <Icon name="collider" />
-          Colliders
-        </button>
-      </div>
-
-      <div className="toolbar-group">
-        <button className="btn btn-sm" onClick={onUndo} title="Undo (Ctrl+Z)" aria-label="Undo" disabled={isPlaying || !undoCount}><Icon name="undo" />Undo</button>
-        <button className="btn btn-sm" onClick={onRedo} title="Redo (Ctrl+Y)" aria-label="Redo" disabled={isPlaying || !redoCount}><Icon name="redo" />Redo</button>
-      </div>
-
-      <div className="toolbar-group">
-        <button className={`btn btn-sm ${isPlaying ? 'btn-playing' : 'btn-play'}`}
-          onClick={onPlayToggle} title="Play/Stop (F5)" aria-label={isPlaying ? 'Stop play mode' : 'Start play mode'}>
-          <Icon name={isPlaying ? 'stop' : 'play'} />
-          {isPlaying ? 'Stop' : 'Play'}
-        </button>
-      </div>
-
-      <div style={{ flex: 1 }} />
-
-      <div className="toolbar-group">
-        <button className="btn btn-sm" onClick={onExport} title="Export project" aria-label="Export project"><Icon name="export" />Export</button>
+      <div className="tool-group view-tools">
+        <button className="tool-button" title="Snap to grid" aria-label="Toggle snap to grid" aria-pressed={!!snapToGrid}
+          onClick={() => updateEditor({ snapToGrid: !snapToGrid })}><Icon name="snap" size={16} /></button>
+        <button className="tool-button" title="Show collider bounds (C)" aria-pressed={!!showColliders}
+          onClick={() => updateEditor({ showColliders: !showColliders })}><Icon name="collider" size={16} /></button>
+        <button className="tool-button" aria-pressed={gridVisible} title={gridVisible ? 'Hide grid' : 'Show grid'}
+          onClick={onToggleGrid}><Icon name="grid" size={16} /></button>
+        <button className="tool-button" title="Frame scene" aria-label="Reset viewport camera" onClick={onFrame}><Icon name="fullscreen" size={16} /></button>
       </div>
     </div>
   );

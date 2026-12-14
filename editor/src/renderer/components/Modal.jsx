@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import Icon from './Icon.jsx';
 
 export default function Modal({
@@ -12,49 +12,45 @@ export default function Modal({
   resizable = true,
   dismissible = true,
 }) {
-  const backdropRef = useRef(null);
-
-  useEffect(() => {
-    if (!open || !dismissible) return;
-    const handler = (e) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, [open, dismissible, onClose]);
-
+  const ref = useRef(null);
+  const startedOutside = useRef(false);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const dialog = ref.current;
+    // Native dialogs keep Tab and Escape inside the topmost picker and put
+    // focus back on the opening control when nested dialogs close.
+    dialog.showModal();
+    dialog.querySelector('[data-initial-focus]')?.focus();
+    return () => dialog.close();
+  }, [open]);
   if (!open) return null;
-  const resolvedMaxWidth = typeof maxWidth === 'number' ? `${maxWidth}px` : maxWidth;
-  const resolvedMinWidth = typeof minWidth === 'number' ? `${minWidth}px` : minWidth;
 
+  function outside(event) {
+    if (event.target !== ref.current) return false;
+    const { top, bottom, left, right } = ref.current.getBoundingClientRect();
+    return event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom;
+  }
+
+  const dimension = value => typeof value === 'number' ? `${value}px` : value;
   return (
-    <div ref={backdropRef} onClick={(e) => { if (dismissible && e.target === backdropRef.current) onClose(); }} style={{
-      position: 'fixed', inset: 0, zIndex: 9999,
-      background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-    }}>
-      <div role="dialog" aria-modal="true" aria-label={title} style={{
-        background: 'var(--bg-panel)', border: '1px solid var(--border)', borderRadius: 8,
-        width: `min(${resolvedMaxWidth}, 92vw)`,
-        minWidth: `min(${resolvedMinWidth}, 92vw)`,
-        maxWidth: '92vw',
-        maxHeight: '90vh',
-        padding: 0, boxShadow: '0 12px 40px rgba(0,0,0,0.5)',
+    <dialog className="editor-dialog" ref={ref} role="dialog" aria-modal="true" aria-label={title || 'Project hub'}
+      onCancel={event => { event.preventDefault(); event.stopPropagation(); if (dismissible) onClose(); }}
+      onPointerDown={event => { startedOutside.current = outside(event); }}
+      onClick={event => { if (dismissible && startedOutside.current && outside(event)) onClose(); }}
+      style={{
+        width: `min(${dimension(maxWidth)}, 92vw)`,
+        minWidth: `min(${dimension(minWidth)}, 92vw)`,
         resize: resizable ? 'both' : 'none',
-        overflow: 'auto',
       }}>
-        {showHeader && (
-          <div style={{
-            padding: '12px 16px', borderBottom: '1px solid var(--border)',
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-          }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>{title}</span>
-            <button onClick={onClose} disabled={!dismissible} aria-label="Close dialog" style={{
-              background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 16, lineHeight: 1,
-            }}><Icon name="close" size={16} /></button>
-          </div>
-        )}
-        <div style={{ padding: '16px', overflow: 'auto' }}>
-          {children}
+      {showHeader && (
+        <div className="dialog-header">
+          <span className="truncate">{title}</span>
+          <button type="button" className="tool-button" onClick={onClose} disabled={!dismissible} aria-label="Close dialog">
+            <Icon name="close" size={16} />
+          </button>
         </div>
-      </div>
-    </div>
+      )}
+      <div className="dialog-content">{children}</div>
+    </dialog>
   );
 }

@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import Modal from './Modal.jsx';
 import Icon from './Icon.jsx';
-import ImageAssetPreview from './ImageAssetPreview.jsx';
+import AssetField from './AssetPicker.jsx';
+import { SceneSwitcher } from './SceneBrowser.jsx';
 
 const PREFAB_DELETE_KEY = '__kozPrefabDelete';
 const LIGHTING_COLOR_PRESET_OPTIONS = [
@@ -56,10 +57,12 @@ function CollapsibleSection({ title, defaultOpen = true, onRemove, children }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div className="panel-section">
-      <h3 style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', userSelect: 'none' }} onClick={() => setOpen(!open)}>
-        <span>{open ? 'v' : '>'} {title}</span>
+      <h3 className="section-heading">
+        <button className="section-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />{title}
+        </button>
         {onRemove && (
-          <button className="btn btn-sm btn-danger btn-icon-only" onClick={(e) => { e.stopPropagation(); onRemove(); }} title={`Remove ${title}`}>x</button>
+          <button className="tool-button" onClick={onRemove} title={`Remove ${title}`}><Icon name="close" size={12} /></button>
         )}
       </h3>
       {open && children}
@@ -113,11 +116,6 @@ export default function Inspector({
   onResetPrefabOverridePath,
   onSavePrefabVariantFromObject,
 }) {
-  const [showImagePicker, setShowImagePicker] = useState(false);
-  const [showParticleImagePicker, setShowParticleImagePicker] = useState(false);
-  const [imageQuery, setImageQuery] = useState('');
-  const [showAudioPicker, setShowAudioPicker] = useState(false);
-  const [audioQuery, setAudioQuery] = useState('');
   const [showComponentPicker, setShowComponentPicker] = useState(false);
   const [componentQuery, setComponentQuery] = useState('');
   const [addingPropertyFor, setAddingPropertyFor] = useState(null);
@@ -126,13 +124,7 @@ export default function Inspector({
   const obj = selectedId && project ? project.objects.find(o => o.id === selectedId) : null;
   const components = obj?.components || {};
   const bindings = components.ScriptBindings || [];
-  const imageAssets = (project.assets || []).filter((a) => a && a.kind === 'image' && a.mime === 'image/png');
-  const audioAssets = (project.assets || []).filter((a) => a && (a.kind === 'audio' || String(a.mime || '').startsWith('audio/')));
   const sceneObjects = (project && project.objects) || [];
-  const imageAssetById = new Map(imageAssets.map((a) => [a.id, a]));
-  const audioAssetById = new Map(audioAssets.map((a) => [a.id, a]));
-  const selectedImageAsset = components.Sprite && components.Sprite.assetId ? imageAssetById.get(components.Sprite.assetId) : null;
-  const selectedAudioAsset = components.Sound && components.Sound.assetId ? audioAssetById.get(components.Sound.assetId) : null;
   const linkedPrefab = obj && obj.prefabId ? (project.prefabs || []).find((p) => p.id === obj.prefabId) : null;
   const prefabVariants = linkedPrefab && Array.isArray(linkedPrefab.variants) ? linkedPrefab.variants : [];
   const hasPrefabOverrides = !!(obj && obj.prefabOverrides && Object.keys(obj.prefabOverrides).length > 0);
@@ -142,31 +134,14 @@ export default function Inspector({
   const selectedVariant = useMemo(() => (
     prefabVariants.find((variant) => variant && variant.id === obj?.variantId) || null
   ), [prefabVariants, obj]);
-  const filteredImages = useMemo(() => {
-    const q = imageQuery.trim().toLowerCase();
-    if (!q) return imageAssets;
-    return imageAssets.filter((asset) => {
-      const id = String(asset.id || '').toLowerCase();
-      const name = String(asset.name || '').toLowerCase();
-      return id.includes(q) || name.includes(q);
-    });
-  }, [imageAssets, imageQuery]);
-  const filteredAudios = useMemo(() => {
-    const q = audioQuery.trim().toLowerCase();
-    if (!q) return audioAssets;
-    return audioAssets.filter((asset) => {
-      const id = String(asset.id || '').toLowerCase();
-      const name = String(asset.name || '').toLowerCase();
-      return id.includes(q) || name.includes(q);
-    });
-  }, [audioAssets, audioQuery]);
   const filteredComponents = useMemo(() => {
     const existing = Object.keys(components).filter((k) => k !== 'Transform' && k !== 'Render' && k !== 'ScriptBindings');
-    const available = AVAILABLE_COMPONENTS.filter((c) => !existing.includes(c.id) && c.id !== 'Transform' && c.id !== 'Render');
+    const available = AVAILABLE_COMPONENTS.filter(c => !existing.includes(c.id) && c.id !== 'Transform' && c.id !== 'Render'
+      && (c.id !== 'Animator' || project.animations?.length));
     const q = componentQuery.trim().toLowerCase();
     if (!q) return available;
     return available.filter((c) => c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q));
-  }, [components, componentQuery]);
+  }, [components, componentQuery, project.animations]);
 
   if (!obj) {
     return (
@@ -308,23 +283,19 @@ export default function Inspector({
   return (
     <div>
       {/* Prefab status bar — always on top */}
-      {linkedPrefab ? (
-        <div style={{
-          display: 'grid', gap: 8, padding: '6px 8px',
-          background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.35)',
-          borderRadius: 6, marginBottom: 6, fontSize: 11,
-        }}>
+      {linkedPrefab && (
+        <div className="prefab-status">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <span style={{ color: 'var(--accent)', fontWeight: 600 }}>Prefab:</span>
+            <Icon name="objGeneric" size={15} />
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{linkedPrefab.name}</span>
             <span style={{ color: 'var(--text-muted)' }}>{isPrefabSourceObject ? 'SOURCE' : (hasPrefabOverrides ? 'OVERRIDDEN' : 'IN SYNC')}</span>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto auto auto', gap: 6, alignItems: 'center' }}>
+          {!isPrefabSourceObject && <div className="prefab-controls">
             <select
+              aria-label="Prefab variant"
               value={obj.variantId || ''}
               onChange={(e) => onSelectPrefabVariant && onSelectPrefabVariant(obj.id, e.target.value || null)}
               style={{ width: '100%' }}
-              disabled={isPrefabSourceObject}
             >
               <option value="">Base Prefab</option>
               {prefabVariants.map((variant) => (
@@ -334,15 +305,14 @@ export default function Inspector({
             <button
               className="btn btn-sm btn-compact"
               onClick={() => onSavePrefabVariantFromObject && onSavePrefabVariantFromObject(obj.id)}
-              disabled={isPrefabSourceObject}
-              title={isPrefabSourceObject ? 'Prefab source objects already define the base values.' : "Save this object's current prefab differences as a reusable variant"}
+              title="Save this object's current prefab differences as a reusable variant"
             >
               Save Variant
             </button>
             <button
               className="btn btn-sm btn-compact"
               onClick={() => onResetPrefabOverrides && onResetPrefabOverrides(obj.id)}
-              disabled={isPrefabSourceObject || !hasPrefabOverrides}
+              disabled={!hasPrefabOverrides}
               title="Reset this instance back to the prefab or selected variant"
             >
               Revert
@@ -350,20 +320,18 @@ export default function Inspector({
             <button
               className="btn btn-sm btn-compact"
               onClick={() => onEditPrefabSource && onEditPrefabSource(linkedPrefab.id)}
-              disabled={isPrefabSourceObject}
-              title={isPrefabSourceObject ? 'Already editing the prefab source object.' : 'Jump to the source object that drives this prefab'}
+              title="Jump to the source object that drives this prefab"
             >
               Edit Source
             </button>
             <button
               className="btn btn-sm btn-compact"
               onClick={() => onUnlinkPrefab && onUnlinkPrefab(obj.id)}
-              disabled={isPrefabSourceObject}
-              title={isPrefabSourceObject ? 'The source object stays linked to its prefab definition.' : 'Unlink this object from its prefab'}
+              title="Unlink this object from its prefab"
             >
               Unlink
             </button>
-          </div>
+          </div>}
           {isPrefabSourceObject ? (
             <div style={{ color: 'var(--text-muted)' }}>
               This object is the prefab source. Changes here propagate to every linked instance.
@@ -397,17 +365,14 @@ export default function Inspector({
             </div>
           )}
         </div>
-      ) : (
-        <div style={{ marginBottom: 6 }}>
-          <button className="btn btn-sm" style={{ width: '100%' }}
-            onClick={() => onCreatePrefabFromObject && onCreatePrefabFromObject(obj.id)}>
-            Save As Prefab
-          </button>
-        </div>
       )}
 
       <div className="panel-section">
-        <h3>Inspector</h3>
+        <h3 className="object-heading">Object
+          {!linkedPrefab && <button className="tool-button" onClick={() => onCreatePrefabFromObject(obj.id)}>
+            <Icon name="objGeneric" />Save as prefab
+          </button>}
+        </h3>
         <div className="field">
           {renderFieldLabel('Name', 'name')}
           <input type="text" value={obj.name || ''} onChange={handleNameChange} />
@@ -516,28 +481,10 @@ export default function Inspector({
       {/* Sprite */}
       {components.Sprite && (
         <CollapsibleSection title="Sprite" onRemove={onRemoveComponent ? () => onRemoveComponent(obj.id, 'Sprite') : undefined}>
-          {components.Sprite.assetId && !imageAssetById.has(components.Sprite.assetId) && (
-            <div style={{ color: '#fca5a5', fontSize: 11, marginBottom: 6 }}>
-              Missing PNG asset reference: {components.Sprite.assetId}
-            </div>
-          )}
           <div className="field">
             {renderFieldLabel('Image', 'components.Sprite.assetId')}
-            <div style={{ display: 'flex', flex: 1, gap: 6, alignItems: 'center' }}>
-              <button className="btn btn-sm" onClick={() => setShowImagePicker(true)}>Select Image</button>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {selectedImageAsset ? selectedImageAsset.name : (components.Sprite.assetId || 'None')}
-              </span>
-              {components.Sprite.assetId && (
-                <button
-                  className="btn btn-sm btn-danger"
-                  onClick={() => handleComponentChange('Sprite', 'assetId', null)}
-                  title="Clear Image"
-                >
-                  x
-                </button>
-              )}
-            </div>
+            <AssetField assets={project.assets} title="Select Sprite Image" value={components.Sprite.assetId}
+              onChange={id => handleComponentChange('Sprite', 'assetId', id)} />
           </div>
           <div className="field">
             {renderFieldLabel('Color', 'components.Sprite.color')}
@@ -556,12 +503,9 @@ export default function Inspector({
           </div>
           <div className="field">
             {renderFieldLabel('Frames', 'components.Sprite.frameAssetIds')}
-            <input
-              type="text"
-              value={Array.isArray(components.Sprite.frameAssetIds) ? components.Sprite.frameAssetIds.join(',') : ''}
-              onChange={(e) => handleComponentChange('Sprite', 'frameAssetIds', e.target.value.split(',').map((v) => v.trim()).filter(Boolean))}
-              placeholder="asset_id_1,asset_id_2"
-            />
+            <AssetField assets={project.assets} title="Select Sprite Frames"
+              value={Array.isArray(components.Sprite.frameAssetIds) ? components.Sprite.frameAssetIds : []}
+              onChange={ids => handleComponentChange('Sprite', 'frameAssetIds', ids)} />
           </div>
           <div className="field">
             {renderFieldLabel('FPS', 'components.Sprite.fps')}
@@ -573,134 +517,6 @@ export default function Inspector({
           </div>
         </CollapsibleSection>
       )}
-      <Modal open={showImagePicker} title="Select Sprite Image" onClose={() => setShowImagePicker(false)} maxWidth={920} minWidth={620}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input
-              type="text"
-              value={imageQuery}
-              onChange={(e) => setImageQuery(e.target.value)}
-              placeholder={`Search ${imageAssets.length} PNG images...`}
-              style={{ flex: 1, padding: '9px 12px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-            />
-            <button className="btn btn-sm" onClick={() => setImageQuery('')} disabled={!imageQuery}>Clear</button>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {filteredImages.length} result{filteredImages.length === 1 ? '' : 's'}
-          </div>
-          <div style={{ maxHeight: '56vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: '#0b1220' }}>
-            {filteredImages.length === 0 && (
-              <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>No images match.</div>
-            )}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
-              {filteredImages.map((asset) => {
-                const active = components.Sprite && components.Sprite.assetId === asset.id;
-                return (
-                  <button
-                    key={asset.id}
-                    type="button"
-                    onClick={() => {
-                      handleComponentChange('Sprite', 'assetId', asset.id);
-                      setShowImagePicker(false);
-                    }}
-                    style={{
-                      border: active ? '1px solid var(--accent)' : '1px solid var(--border)',
-                      borderRadius: 6,
-                      background: active ? 'rgba(59,130,246,0.12)' : '#111827',
-                      color: 'var(--text)',
-                      padding: 8,
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                    }}
-                  >
-                    <div style={{ height: 90, background: '#1f2937', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 7 }}>
-                      <ImageAssetPreview
-                        asset={asset}
-                        assetById={imageAssetById}
-                        alt={asset.name || asset.id}
-                        fit="cover"
-                        fallback={<span style={{ fontSize: 10, color: 'var(--text-muted)' }}>No Preview</span>}
-                      />
-                    </div>
-                    <div style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{asset.name || asset.id}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </Modal>
-      <Modal open={showAudioPicker} title="Select Audio File" onClose={() => setShowAudioPicker(false)} maxWidth={980} minWidth={520} resizable={false}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input
-              type="text"
-              value={audioQuery}
-              onChange={(e) => setAudioQuery(e.target.value)}
-              placeholder={`Search ${audioAssets.length} audio files...`}
-              style={{ flex: 1, padding: '9px 12px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-            />
-            <button className="btn btn-sm" onClick={() => setAudioQuery('')} disabled={!audioQuery}>Clear</button>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {filteredAudios.length} result{filteredAudios.length === 1 ? '' : 's'}
-          </div>
-          <div style={{ maxHeight: '56vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: '#0b1220' }}>
-            {filteredAudios.length === 0 && (
-              <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>No audio files match.</div>
-            )}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
-              {filteredAudios.map((asset) => {
-                const src = asset.previewUrl || asset.url || asset.src || null;
-                const active = components.Sound && components.Sound.assetId === asset.id;
-                return (
-                  <div
-                    key={asset.id}
-                    style={{
-                      border: active ? '1px solid var(--accent)' : '1px solid var(--border)',
-                      borderRadius: 6,
-                      background: active ? 'rgba(59,130,246,0.12)' : '#111827',
-                      color: 'var(--text)',
-                      padding: 8,
-                      display: 'grid',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginBottom: 6 }} title={asset.name || asset.id}>
-                          {asset.name || asset.id}
-                        </div>
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)', marginBottom: 6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={asset.id}>
-                          {asset.id}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className={`btn btn-sm${active ? ' active' : ''}`}
-                        onClick={() => {
-                          handleComponentChange('Sound', 'assetId', asset.id);
-                          setShowAudioPicker(false);
-                        }}
-                      >
-                        {active ? 'Selected' : 'Use'}
-                      </button>
-                    </div>
-                    {src ? (
-                      <audio controls preload="none" style={{ width: '100%', minWidth: 0, display: 'block' }}>
-                        <source src={src} />
-                      </audio>
-                    ) : (
-                      <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>No preview source</div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </Modal>
-
       {/* Collider */}
       {components.Collider && (
         <CollapsibleSection title="Collider" onRemove={onRemoveComponent ? () => onRemoveComponent(obj.id, 'Collider') : undefined}>
@@ -957,28 +773,10 @@ export default function Inspector({
       {/* Sound */}
       {components.Sound && (
         <CollapsibleSection title="Sound" onRemove={onRemoveComponent ? () => onRemoveComponent(obj.id, 'Sound') : undefined}>
-          {components.Sound.assetId && !audioAssetById.has(components.Sound.assetId) && (
-            <div style={{ color: '#fca5a5', fontSize: 11, marginBottom: 6 }}>
-              Missing audio reference: {components.Sound.assetId}
-            </div>
-          )}
           <div className="field">
             {renderFieldLabel('File', 'components.Sound.assetId')}
-            <div style={{ display: 'flex', flex: 1, gap: 6, alignItems: 'center' }}>
-              <button className="btn btn-sm" onClick={() => setShowAudioPicker(true)}>Select Audio</button>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {selectedAudioAsset ? selectedAudioAsset.name : (components.Sound.assetId || 'None')}
-              </span>
-              {components.Sound.assetId && (
-                <button
-                  className="btn btn-sm btn-danger"
-                  onClick={() => handleComponentChange('Sound', 'assetId', null)}
-                  title="Clear Audio"
-                >
-                  x
-                </button>
-              )}
-            </div>
+            <AssetField assets={project.assets} title="Select Audio File" value={components.Sound.assetId} audio
+              onChange={id => handleComponentChange('Sound', 'assetId', id)} />
           </div>
           <div className="field">
             {renderFieldLabel('Category', 'components.Sound.category')}
@@ -1313,15 +1111,8 @@ export default function Inspector({
           </div>
           <div className="field">
             {renderFieldLabel('Image', 'components.ParticleEmitter.image')}
-            <div style={{ display: 'flex', flex: 1, gap: 6, alignItems: 'center' }}>
-              <button className="btn btn-sm" onClick={() => setShowParticleImagePicker(true)}>Select Image</button>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {components.ParticleEmitter.image ? (imageAssetById.get(components.ParticleEmitter.image) || {}).name || components.ParticleEmitter.image : 'None (circle)'}
-              </span>
-              {components.ParticleEmitter.image && (
-                <button className="btn btn-sm btn-danger" onClick={() => handleComponentChange('ParticleEmitter', 'image', null)} title="Clear Image">x</button>
-              )}
-            </div>
+            <AssetField assets={project.assets} title="Select Particle Image" value={components.ParticleEmitter.image} empty="None (circle)"
+              onChange={id => handleComponentChange('ParticleEmitter', 'image', id)} />
           </div>
           {components.ParticleEmitter.image && (
             <>
@@ -1339,67 +1130,6 @@ export default function Inspector({
           )}
         </CollapsibleSection>
       )}
-      <Modal open={showParticleImagePicker} title="Select Particle Image" onClose={() => setShowParticleImagePicker(false)} maxWidth={920} minWidth={620}>
-        <div style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input
-              type="text"
-              value={imageQuery}
-              onChange={(e) => setImageQuery(e.target.value)}
-              placeholder={`Search ${imageAssets.length} PNG images...`}
-              style={{ flex: 1, padding: '9px 12px', background: 'var(--bg-input)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }}
-            />
-            <button className="btn btn-sm" onClick={() => setImageQuery('')} disabled={!imageQuery}>Clear</button>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {filteredImages.length} result{filteredImages.length === 1 ? '' : 's'}
-          </div>
-          <div style={{ maxHeight: '56vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: '#0b1220' }}>
-            {filteredImages.length === 0 && (
-              <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>No images found.</div>
-            )}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
-              {filteredImages.map((asset) => {
-                const active = components.ParticleEmitter && components.ParticleEmitter.image === asset.id;
-                return (
-                  <button
-                    key={asset.id}
-                    type="button"
-                    onClick={() => {
-                      handleComponentChange('ParticleEmitter', 'image', asset.id);
-                      setShowParticleImagePicker(false);
-                    }}
-                    style={{
-                      border: active ? '1px solid var(--accent)' : '1px solid var(--border)',
-                      borderRadius: 6,
-                      background: active ? 'rgba(59,130,246,0.12)' : '#111827',
-                      color: 'var(--text)',
-                      padding: 8,
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                    }}
-                  >
-                    <div style={{ height: 90, background: '#1f2937', borderRadius: 4, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 7 }}>
-                      <ImageAssetPreview
-                        asset={asset}
-                        assetById={imageAssetById}
-                        alt={asset.name || asset.id}
-                        fit="contain"
-                        fallback={<span style={{ fontSize: 10, color: 'var(--text-muted)' }}>No Preview</span>}
-                        imageStyle={{ imageRendering: 'pixelated' }}
-                      />
-                    </div>
-                    <div style={{ fontSize: 11, fontWeight: active ? 600 : 400, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {asset.name || asset.id}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </Modal>
-
       {/* Script Bindings (multiple) */}
       <div className="panel-section">
         <h3 style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1411,7 +1141,7 @@ export default function Inspector({
         )}
         {bindings.map((binding, idx) => {
           const script = (project.scripts || []).find(s => s.id === binding.scriptId);
-          const props = binding.properties || {};
+          const props = { ...binding.properties };
           const propKeys = Object.keys(props);
           return (
             <div key={idx} style={{
@@ -1440,7 +1170,7 @@ export default function Inspector({
               {script && (() => {
                 const declared = parseScriptProps(script.source);
                 const declaredNames = new Set(declared.map(d => d.name));
-                // Auto-sync: ensure declared props exist in binding
+                // Display defaults without writing to the project on selection.
                 declared.forEach(d => {
                   if (!(d.name in props)) {
                     props[d.name] = d.defaultValue;
@@ -1457,16 +1187,8 @@ export default function Inspector({
                             onChange={(e) => handlePropertyChange(idx, d.name, e.target.checked)}
                             style={{ cursor: 'pointer' }} />
                         ) : d.type === 'scene' ? (
-                          <select
-                            value={props[d.name] ?? ''}
-                            style={{ fontSize: 11 }}
-                            onChange={(e) => handlePropertyChange(idx, d.name, e.target.value)}
-                          >
-                            <option value="">-- Select Scene --</option>
-                            {(project.scenes || []).map((scene) => (
-                              <option key={scene.id} value={scene.id}>{scene.name || scene.id}</option>
-                            ))}
-                          </select>
+                          <SceneSwitcher project={project} label={`Select scene for ${d.name}`}
+                            value={props[d.name]} onChange={id => handlePropertyChange(idx, d.name, id)} />
                         ) : d.type === 'color' ? (
                           <input type="color" value={props[d.name] || '#ffffff'} style={{ width: 36, height: 20, padding: 0, border: 'none', cursor: 'pointer' }}
                             onChange={(e) => handlePropertyChange(idx, d.name, e.target.value)} />
@@ -1513,7 +1235,7 @@ export default function Inspector({
       </div>
 
       {/* Animator */}
-      {components.Animator && (
+      {components.Animator && !!project.animations?.length && (
         <CollapsibleSection title="Animator" onRemove={onRemoveComponent ? () => onRemoveComponent(obj.id, 'Animator') : undefined}>
           <div className="field">
             {renderFieldLabel('Clip', 'components.Animator.clipId')}

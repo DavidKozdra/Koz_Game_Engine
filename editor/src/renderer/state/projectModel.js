@@ -902,7 +902,7 @@ function ensureProjectShape(project) {
     ...scene,
     objects: (scene.objects || []).map((obj) => normalizeProjectObject(obj, prefabById)),
   }));
-  if (!next.activeSceneId) next.activeSceneId = next.scenes[0].id;
+  if (!next.scenes.some(scene => scene.id === next.activeSceneId)) next.activeSceneId = next.scenes[0].id;
   const activeScene = next.scenes.find((s) => s.id === next.activeSceneId) || next.scenes[0];
   if (activeScene) {
     next.world = normalizeWorld(activeScene.world || next.world);
@@ -967,9 +967,13 @@ function applyProjectPatch(project, patch, options = {}) {
     });
   }
 
+  // The root fields mirror the start scene. After deleting one of two scenes,
+  // an empty remaining world must not hydrate from the deleted scene's data.
+  const start = nextScenes.find(scene => scene.id === (nextPatch.activeSceneId || base.activeSceneId)) || nextScenes[0];
   return ensureProjectShape({
     ...base,
     ...nextPatch,
+    ...(start ? { world: start.world, objects: start.objects } : {}),
     ...(nextScenes.length > 0 ? { scenes: nextScenes } : {}),
   });
 }

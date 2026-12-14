@@ -110,6 +110,14 @@ async function main() {
     'single-scene load hydrates top-level world tiles into an empty scene copy'
   );
 
+  const emptyScene = { id: 'studio', name: 'Studio', world: createWorld([['empty']]), objects: [] };
+  const withEmptyScene = applyProjectPatch(repairedSingleScene, { scenes: [...repairedSingleScene.scenes, emptyScene] });
+  const remaining = applyProjectPatch(withEmptyScene, { scenes: [emptyScene] });
+  assert(remaining.activeSceneId === 'studio', 'removing the start scene picks a surviving scene');
+  assert(remaining.scenes[0].world.grid[0][0] === 'empty' && remaining.world.cols === 1
+    && !remaining.scenes[0].objects.some(obj => obj.name === 'Player'),
+    'deleting the other scene does not copy its tiles or objects into the last empty scene');
+
   const displayProject = ensureProjectShape({
     schemaVersion: 1,
     meta: {

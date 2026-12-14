@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import AssetsSceneBrowser from './AssetsSceneBrowser.jsx';
+import AssetBrowser from './AssetBrowser.jsx';
+import AssetField from './AssetPicker.jsx';
+import Modal from './Modal.jsx';
 import { getDefaultExportTarget, getExportTargetOptions } from '../lib/exportTargets.js';
 import {
   buildDisplayStageLayout,
-  createPrefabFromObject,
   getProjectDisplaySettings,
   getProjectResolution,
 } from '../state/projectModel.js';
@@ -102,18 +103,18 @@ export default function SystemsTab({
   selectedSceneId,
   onPatchProject,
   onSelectObject,
-  onSelectScene,
-  onSetStartScene,
+  onOpenScene,
+  onPlaceImage,
   onEditPrefabSource,
-  onRenamePrefabVariant,
-  onDeletePrefabVariant,
+  onCreatePrefabFromObject,
   onSavePrefabVariantFromObject,
 }) {
   const [cellTypeName, setCellTypeName] = useState('');
   const [themeName, setThemeName] = useState((project && project.editorTheme) || 'slate');
   const [pluginName, setPluginName] = useState('');
 
-  const objects = project.objects || [];
+  const [showTiles, setShowTiles] = useState(false);
+  const objects = project.scenes.find(scene => scene.id === selectedSceneId)?.objects || project.objects || [];
   const nativeExport = typeof window.api?.exportBuild === 'function';
   const selectedObject = useMemo(() => objects.find((o) => o.id === selectedObjectId) || null, [objects, selectedObjectId]);
 
@@ -175,16 +176,6 @@ export default function SystemsTab({
         ...project.layers,
         [group]: project.layers[group].map((l) => (l.id === id ? { ...l, [field]: value } : l)),
       },
-    });
-  }
-
-  function addPrefabFromSelected() {
-    if (!selectedObject) return;
-    patch({
-      prefabs: [...project.prefabs, createPrefabFromObject(selectedObject, {
-        id: `prefab_${Date.now().toString(36)}`,
-        name: `${selectedObject.name || selectedObject.type} Prefab`,
-      })],
     });
   }
 
@@ -252,24 +243,6 @@ export default function SystemsTab({
       prefabs: [],
     });
     if (onSelectObject) onSelectObject(null);
-  }
-
-  if (mode === 'scenes') {
-    return (
-      <div style={{ overflow: 'auto', padding: 12, display: 'grid', gap: 12 }}>
-        <AssetsSceneBrowser
-          project={project}
-          onPatchProject={onPatchProject}
-          onSelectScene={onSelectScene}
-          onSetStartScene={onSetStartScene}
-          selectedSceneId={selectedSceneId}
-          showScenes={true}
-          showImages={false}
-          showPrefabs={false}
-          title="Scenes"
-        />
-      </div>
-    );
   }
 
   if (mode === 'settings') {
@@ -577,113 +550,84 @@ export default function SystemsTab({
   }
 
   return (
-    <div style={{ overflow: 'auto', padding: 12, display: 'grid', gap: 12 }}>
-      <AssetsSceneBrowser
+    <>
+      <AssetBrowser
         project={project}
-        selectedObjectId={selectedObjectId}
-        onSelectObject={onSelectObject}
+        selectedObject={selectedObject}
         onPatchProject={onPatchProject}
-        onSelectScene={onSelectScene}
-        onSetStartScene={onSetStartScene}
-        selectedSceneId={selectedSceneId}
-        showScenes={false}
-        showImages={true}
-        showPrefabs={true}
+        onOpenScene={onOpenScene}
+        onPlaceImage={onPlaceImage}
+        onShowTiles={() => setShowTiles(true)}
+        onAddPrefab={onCreatePrefabFromObject}
         onEditPrefabSource={onEditPrefabSource}
         onDeletePrefab={removePrefab}
-        onRenamePrefabVariant={onRenamePrefabVariant}
-        onDeletePrefabVariant={onDeletePrefabVariant}
         onSavePrefabVariantFromObject={onSavePrefabVariantFromObject}
-        title="Assets"
       />
-
-      <div className="panel-section" style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
-        <h3>Cell Types</h3>
-        <div className="field">
-          <label>New Type</label>
-          <input value={cellTypeName} onChange={(e) => setCellTypeName(e.target.value)} placeholder="ground, water, etc" />
-          <button className="btn btn-sm" onClick={addCellType}>Add</button>
-        </div>
-        {(project.cellTypes || []).map((type) => (
-          <div key={type.id} style={{ borderTop: '1px solid var(--border)', marginTop: 8, paddingTop: 8 }}>
-            <div className="field">
-              <label>Name</label>
-              <input value={type.name} onChange={(e) => updateCellType(type.id, 'name', e.target.value)} />
-            </div>
-            <div className="field">
-              <label>Color</label>
-              <input type="color" value={type.color || '#64748b'} onChange={(e) => updateCellType(type.id, 'color', e.target.value)} />
-              <label style={{ width: 80 }}>Layer</label>
-              <select value={type.layerId || ''} onChange={(e) => updateCellType(type.id, 'layerId', e.target.value)}>
-                {(project.layers.cells || []).map((layer) => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
-              </select>
-            </div>
-            <div className="field">
-              <label>Image</label>
-              <select
-                value={type.imageAssetId || ''}
-                onChange={(e) => updateCellType(type.id, 'imageAssetId', e.target.value || null)}
-                style={{ flex: 1 }}
-              >
-                <option value="">None (color only)</option>
-                {((project.assets || []).filter((a) => a && a.kind === 'image' && a.mime === 'image/png')).map((a) => (
-                  <option key={a.id} value={a.id}>{a.name || a.id}</option>
-                ))}
-              </select>
-              {type.imageAssetId && (() => {
-                const asset = (project.assets || []).find((a) => a.id === type.imageAssetId);
-                const src = asset && (asset.previewUrl || asset.url || asset.src);
-                return src ? <img src={src} alt="" style={{ width: 24, height: 24, objectFit: 'contain', borderRadius: 2, marginLeft: 4 }} /> : null;
-              })()}
-            </div>
-            <div className="field">
-              <label>Collision</label>
-              <input type="checkbox" checked={!!type.collision} onChange={(e) => updateCellType(type.id, 'collision', e.target.checked)} />
-              <label style={{ width: 80 }}>Physics</label>
-              <input type="checkbox" checked={!!(type.rigidBody && type.rigidBody.enabled)} onChange={(e) => updateCellTypeRigidBody(type.id, 'enabled', e.target.checked)} />
-            </div>
-            <div className="field">
-              <label>Weight</label>
-              <input type="number" value={(type.rigidBody && type.rigidBody.weight) || 0} onChange={(e) => updateCellTypeRigidBody(type.id, 'weight', parseFloat(e.target.value) || 0)} />
-              <label style={{ width: 80 }}>Friction</label>
-              <input type="number" value={(type.rigidBody && type.rigidBody.friction) || 0} onChange={(e) => updateCellTypeRigidBody(type.id, 'friction', parseFloat(e.target.value) || 0)} />
-              {type.id !== 'empty' && <button className="btn btn-sm btn-danger" onClick={() => removeCellType(type.id)}>Delete</button>}
-            </div>
+      <Modal open={showTiles} title="Cells & layers" maxWidth={740} onClose={() => setShowTiles(false)}>
+        <div className="panel-section" style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
+          <h3>Cell Types</h3>
+          <div className="field">
+            <label>New Type</label>
+            <input value={cellTypeName} onChange={(e) => setCellTypeName(e.target.value)} placeholder="ground, water, etc" />
+            <button className="btn btn-sm" onClick={addCellType}>Add</button>
           </div>
-        ))}
-      </div>
-
-      <div className="panel-section" style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
-        <h3>Layers</h3>
-        {['cells', 'objects'].map((group) => (
-          <div key={group} style={{ marginBottom: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-              <strong style={{ fontSize: 12, textTransform: 'capitalize' }}>{group}</strong>
-              <button className="btn btn-sm" onClick={() => addLayer(group)}>+ Layer</button>
-            </div>
-            {(project.layers[group] || []).map((layer) => (
-              <div key={layer.id} className="field">
-                <input value={layer.name} onChange={(e) => updateLayer(group, layer.id, 'name', e.target.value)} />
-                <label style={{ width: 55 }}>Visible</label>
-                <input type="checkbox" checked={layer.visible !== false} onChange={(e) => updateLayer(group, layer.id, 'visible', e.target.checked)} />
-                <label style={{ width: 40 }}>Z</label>
-                <input type="number" value={layer.order || 0} onChange={(e) => updateLayer(group, layer.id, 'order', parseInt(e.target.value, 10) || 0)} />
+          {(project.cellTypes || []).map((type) => (
+            <div key={type.id} style={{ borderTop: '1px solid var(--border)', marginTop: 8, paddingTop: 8 }}>
+              <div className="field">
+                <label>Name</label>
+                <input value={type.name} onChange={(e) => updateCellType(type.id, 'name', e.target.value)} />
               </div>
-            ))}
-          </div>
-        ))}
-      </div>
+              <div className="field">
+                <label>Color</label>
+                <input type="color" value={type.color || '#64748b'} onChange={(e) => updateCellType(type.id, 'color', e.target.value)} />
+                <label style={{ width: 80 }}>Layer</label>
+                <select value={type.layerId || ''} onChange={(e) => updateCellType(type.id, 'layerId', e.target.value)}>
+                  {(project.layers.cells || []).map((layer) => <option key={layer.id} value={layer.id}>{layer.name}</option>)}
+                </select>
+              </div>
+              <div className="field">
+                <label>Image</label>
+                <AssetField assets={project.assets} title={`Select image for ${type.name}`}
+                  value={type.imageAssetId} empty="None (color only)" onChange={id => updateCellType(type.id, 'imageAssetId', id)} />
+              </div>
+              <div className="field">
+                <label>Collision</label>
+                <input type="checkbox" checked={!!type.collision} onChange={(e) => updateCellType(type.id, 'collision', e.target.checked)} />
+                <label style={{ width: 80 }}>Physics</label>
+                <input type="checkbox" checked={!!(type.rigidBody && type.rigidBody.enabled)} onChange={(e) => updateCellTypeRigidBody(type.id, 'enabled', e.target.checked)} />
+              </div>
+              <div className="field">
+                <label>Weight</label>
+                <input type="number" value={(type.rigidBody && type.rigidBody.weight) || 0} onChange={(e) => updateCellTypeRigidBody(type.id, 'weight', parseFloat(e.target.value) || 0)} />
+                <label style={{ width: 80 }}>Friction</label>
+                <input type="number" value={(type.rigidBody && type.rigidBody.friction) || 0} onChange={(e) => updateCellTypeRigidBody(type.id, 'friction', parseFloat(e.target.value) || 0)} />
+                {type.id !== 'empty' && <button className="btn btn-sm btn-danger" onClick={() => removeCellType(type.id)}>Delete</button>}
+              </div>
+            </div>
+          ))}
+        </div>
 
-      <div className="panel-section" style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
-        <h3>Prefab Tools</h3>
-        <div style={{ marginBottom: 8 }}>
-          <button className="btn btn-sm" onClick={addPrefabFromSelected} disabled={!selectedObject}>Save Selected As Prefab</button>
-          {!selectedObject && <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-muted)' }}>Select an object first</span>}
+        <div className="panel-section" style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
+          <h3>Layers</h3>
+          {['cells', 'objects'].map((group) => (
+            <div key={group} style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <strong style={{ fontSize: 12, textTransform: 'capitalize' }}>{group}</strong>
+                <button className="btn btn-sm" onClick={() => addLayer(group)}>+ Layer</button>
+              </div>
+              {(project.layers[group] || []).map((layer) => (
+                <div key={layer.id} className="field">
+                  <input value={layer.name} onChange={(e) => updateLayer(group, layer.id, 'name', e.target.value)} />
+                  <label style={{ width: 55 }}>Visible</label>
+                  <input type="checkbox" checked={layer.visible !== false} onChange={(e) => updateLayer(group, layer.id, 'visible', e.target.checked)} />
+                  <label style={{ width: 40 }}>Z</label>
+                  <input type="number" value={layer.order || 0} onChange={(e) => updateLayer(group, layer.id, 'order', parseInt(e.target.value, 10) || 0)} />
+                </div>
+              ))}
+            </div>
+          ))}
         </div>
-        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          Detailed prefab source and variant management now lives in the prefab browser above.
-        </div>
-      </div>
-    </div>
+      </Modal>
+    </>
   );
 }

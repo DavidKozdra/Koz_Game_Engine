@@ -1,17 +1,15 @@
-const IMAGE_FILE_EXT_PATTERN = /\.(png|jpg|jpeg|gif|webp|svg)$/i;
+const IMAGE_FILE_EXT_PATTERN = /\.(png|jpg|jpeg|gif|webp|svg|avif)(?:[?#].*)?$/i;
 
 export function imageSrc(asset) {
-  return asset && (asset.previewUrl || asset.url || asset.src)
-    ? (asset.previewUrl || asset.url || asset.src)
-    : null;
+  return asset?.previewUrl || asset?.url || asset?.src || asset?.path || null;
 }
 
 export function isImageAsset(asset) {
   if (!asset || typeof asset !== 'object') return false;
   if (asset.kind === 'image') return true;
   if (asset.mime && String(asset.mime).startsWith('image/')) return true;
-  const src = String(asset.url || asset.src || asset.path || asset.previewUrl || '').toLowerCase();
-  return IMAGE_FILE_EXT_PATTERN.test(src);
+  const src = imageSrc(asset) || '';
+  return /^data:image\//i.test(src) || IMAGE_FILE_EXT_PATTERN.test(src);
 }
 
 export function hasValidFrameRect(asset) {
@@ -85,7 +83,7 @@ export function readImageFilesAsAssets(fileList) {
         img.onerror = () => resolve(null);
         img.src = dataUrl;
       };
-      reader.onerror = () => resolve(null);
+      reader.onerror = reader.onabort = () => resolve(null);
       reader.readAsDataURL(file);
     })
   ))).then((assets) => assets.filter(Boolean));

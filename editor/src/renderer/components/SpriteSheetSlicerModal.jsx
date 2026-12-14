@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Modal from './Modal.jsx';
 import Icon from './Icon.jsx';
+import AssetField from './AssetPicker.jsx';
+import { imageSrc } from '../lib/imageAssets.js';
 
 const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.gif,.webp,.svg,image/png,image/jpeg,image/gif,image/webp,image/svg+xml';
 const MIN_SEGMENT_SIZE = 8;
-
-function imageSrc(asset) {
-  return asset && (asset.previewUrl || asset.url || asset.src) ? (asset.previewUrl || asset.url || asset.src) : null;
-}
 
 function clampSegmentCount(size, requestedCount) {
   const nextCount = Math.max(1, parseInt(String(requestedCount), 10) || 1);
@@ -81,6 +79,7 @@ export default function SpriteSheetSlicerModal({
   );
   const selectedAssetId = selectedAsset ? selectedAsset.id : null;
   const previewSrc = imageSrc(selectedAsset);
+  const sheetRatio = Math.max(1, sheetSize.width) / Math.max(1, sheetSize.height);
   const columnSegments = useMemo(() => buildSegments(sheetSize.width, columnCuts), [sheetSize.width, columnCuts]);
   const rowSegments = useMemo(() => buildSegments(sheetSize.height, rowCuts), [sheetSize.height, rowCuts]);
   const totalFrames = columnSegments.length * rowSegments.length;
@@ -162,9 +161,11 @@ export default function SpriteSheetSlicerModal({
 
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', stopGuideDrag);
+    window.addEventListener('pointercancel', stopGuideDrag);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', stopGuideDrag);
+      window.removeEventListener('pointercancel', stopGuideDrag);
       window.document.body.style.cursor = '';
       window.document.body.style.userSelect = '';
     };
@@ -185,6 +186,7 @@ export default function SpriteSheetSlicerModal({
   function beginGuideDrag(axis, index, event) {
     event.preventDefault();
     event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
     dragGuideRef.current = { axis, index };
     window.document.body.style.cursor = axis === 'x' ? 'ew-resize' : 'ns-resize';
     window.document.body.style.userSelect = 'none';
@@ -287,7 +289,7 @@ export default function SpriteSheetSlicerModal({
       minWidth={540}
       resizable={false}
     >
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(320px, 100%), 1fr))', gap: 16 }}>
         <div style={{ display: 'grid', gap: 12, alignContent: 'start', minWidth: 0 }}>
           <div
             onDragEnter={(event) => { event.preventDefault(); setDropActive(true); }}
@@ -300,7 +302,7 @@ export default function SpriteSheetSlicerModal({
               padding: 14,
               borderRadius: 10,
               border: dropActive ? '1px solid var(--accent)' : '1px dashed rgba(148,163,184,0.45)',
-              background: dropActive ? 'rgba(59,130,246,0.12)' : 'rgba(15,23,42,0.5)',
+              background: dropActive ? 'var(--accent-soft)' : 'var(--well)',
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
@@ -308,9 +310,9 @@ export default function SpriteSheetSlicerModal({
               Import Sprite Sheet
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              Drop PNG, JPG, WEBP, or SVG files here, or open one from disk. Imported images are added to the asset list immediately.
+              Drop images here or open them from disk to add them to Assets.
             </div>
-            <button className="btn btn-sm" onClick={() => fileInputRef.current && fileInputRef.current.click()}>
+            <button className="action" onClick={() => fileInputRef.current && fileInputRef.current.click()}>
               <Icon name="import" />
               Choose Images
             </button>
@@ -327,18 +329,12 @@ export default function SpriteSheetSlicerModal({
             />
           </div>
 
-          <div style={{ display: 'grid', gap: 10, padding: 14, borderRadius: 10, border: '1px solid rgba(148,163,184,0.18)', background: 'rgba(15,23,42,0.45)' }}>
+          <div style={{ display: 'grid', gap: 10, padding: 14, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--well)' }}>
             <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--text-muted)' }}>Sheet Setup</div>
             <div className="field" style={{ marginBottom: 0, alignItems: 'stretch' }}>
               <label style={{ width: 64 }}>Source</label>
-              <select value={sheetAssetId} onChange={(event) => setSheetAssetId(event.target.value)}>
-                <option value="">Select image</option>
-                {images.map((asset) => (
-                  <option key={asset.id} value={asset.id}>
-                    {asset.name || asset.id}
-                  </option>
-                ))}
-              </select>
+              <AssetField assets={images} title="Choose source sheet" value={sheetAssetId}
+                empty="Choose image" onChange={id => setSheetAssetId(id || '')} />
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
               <label style={{ width: 64 }}>Prefix</label>
@@ -354,44 +350,46 @@ export default function SpriteSheetSlicerModal({
                 <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Columns</span>
                 <input
                   type="number"
+                  aria-label="Sheet columns"
                   min={1}
                   value={gridCols}
                   onChange={(event) => updateGrid('x', event.target.value)}
-                  style={{ padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-input)', color: 'var(--text)' }}
+                  style={{ minWidth: 0, padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-input)', color: 'var(--text)' }}
                 />
               </div>
               <div style={{ display: 'grid', gap: 4 }}>
                 <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Rows</span>
                 <input
                   type="number"
+                  aria-label="Sheet rows"
                   min={1}
                   value={gridRows}
                   onChange={(event) => updateGrid('y', event.target.value)}
-                  style={{ padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-input)', color: 'var(--text)' }}
+                  style={{ minWidth: 0, padding: '7px 9px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-input)', color: 'var(--text)' }}
                 />
               </div>
             </div>
-            <button className="btn btn-sm" onClick={resetGuides} disabled={!sheetSize.width || !sheetSize.height}>
+            <button className="action" onClick={resetGuides} disabled={!sheetSize.width || !sheetSize.height}>
               <Icon name="reset" />
               Reset Evenly
             </button>
             <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              Drag the blue guides in the preview to fine-tune uneven spacing. Use the numeric fields when you want to add or remove slices quickly.
+              Set the rows and columns, then drag the blue guides to adjust individual cuts.
             </div>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 8 }}>
-            <div style={{ padding: '10px 12px', borderRadius: 10, border: '1px solid rgba(148,163,184,0.18)', background: 'rgba(15,23,42,0.45)' }}>
+            <div style={{ padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border)', background: 'var(--well)' }}>
               <div style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--text-muted)' }}>Columns</div>
               <div style={{ marginTop: 4, fontSize: 16, fontWeight: 600 }}>{columnSegments.length}</div>
               <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-muted)' }}>{summarizeSegments(columnSegments)}</div>
             </div>
-            <div style={{ padding: '10px 12px', borderRadius: 10, border: '1px solid rgba(148,163,184,0.18)', background: 'rgba(15,23,42,0.45)' }}>
+            <div style={{ padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border)', background: 'var(--well)' }}>
               <div style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--text-muted)' }}>Rows</div>
               <div style={{ marginTop: 4, fontSize: 16, fontWeight: 600 }}>{rowSegments.length}</div>
               <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-muted)' }}>{summarizeSegments(rowSegments)}</div>
             </div>
-            <div style={{ gridColumn: '1 / -1', padding: '10px 12px', borderRadius: 10, border: '1px solid rgba(148,163,184,0.18)', background: 'rgba(15,23,42,0.45)' }}>
+            <div style={{ gridColumn: '1 / -1', padding: '10px 12px', borderRadius: 10, border: '1px solid var(--border)', background: 'var(--well)' }}>
               <div style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--text-muted)' }}>Output</div>
               <div style={{ marginTop: 4, fontSize: 16, fontWeight: 600 }}>{totalFrames} frame{totalFrames === 1 ? '' : 's'}</div>
               <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-muted)' }}>
@@ -401,16 +399,16 @@ export default function SpriteSheetSlicerModal({
           </div>
 
           {status && (
-            <div style={{ padding: '10px 12px', borderRadius: 8, border: `1px solid ${statusColor}`, color: statusColor, background: 'rgba(15,23,42,0.45)', fontSize: 12 }}>
+            <div style={{ padding: '10px 12px', borderRadius: 8, border: `1px solid ${statusColor}`, color: statusColor, background: 'var(--well)', fontSize: 12 }}>
               {status.text}
             </div>
           )}
 
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn btn-sm" onClick={onClose}>
+            <button className="action" onClick={onClose}>
               Close
             </button>
-            <button className="btn btn-sm" onClick={createFrames} disabled={!selectedAsset || !previewSrc || totalFrames === 0}>
+            <button className="action primary" onClick={createFrames} disabled={!selectedAsset || !previewSrc || totalFrames === 0}>
               <Icon name="grid" />
               Create Frames
             </button>
@@ -437,8 +435,8 @@ export default function SpriteSheetSlicerModal({
           <div
             style={{
               borderRadius: 12,
-              border: dropActive ? '1px solid var(--accent)' : '1px solid rgba(148,163,184,0.18)',
-              background: 'linear-gradient(135deg, rgba(15,23,42,0.96), rgba(15,23,42,0.72))',
+              border: dropActive ? '1px solid var(--accent)' : '1px solid var(--border)',
+              background: 'var(--well)',
               padding: 14,
               minHeight: 340,
             }}
@@ -468,9 +466,10 @@ export default function SpriteSheetSlicerModal({
                   ref={stageRef}
                   style={{
                     position: 'relative',
-                    width: '100%',
-                    maxHeight: '56vh',
-                    aspectRatio: `${Math.max(1, sheetSize.width || 1)} / ${Math.max(1, sheetSize.height || 1)}`,
+                    // Limit both axes together. Letterboxing inside this box
+                    // would shift the draggable guides away from image pixels.
+                    width: `min(100%, ${56 * sheetRatio}vh)`,
+                    aspectRatio: sheetRatio,
                   }}
                 >
                   <img
@@ -508,6 +507,7 @@ export default function SpriteSheetSlicerModal({
                     <button
                       key={`col-cut-${index}`}
                       type="button"
+                      aria-label={`Column guide ${index + 1}`}
                       onPointerDown={(event) => beginGuideDrag('x', index, event)}
                       style={{
                         position: 'absolute',
@@ -516,6 +516,7 @@ export default function SpriteSheetSlicerModal({
                         left: `calc(${(cut / sheetSize.width) * 100}% - 8px)`,
                         width: 16,
                         cursor: 'ew-resize',
+                        touchAction: 'none',
                         border: 'none',
                         background: 'transparent',
                         padding: 0,
@@ -530,6 +531,7 @@ export default function SpriteSheetSlicerModal({
                     <button
                       key={`row-cut-${index}`}
                       type="button"
+                      aria-label={`Row guide ${index + 1}`}
                       onPointerDown={(event) => beginGuideDrag('y', index, event)}
                       style={{
                         position: 'absolute',
@@ -538,6 +540,7 @@ export default function SpriteSheetSlicerModal({
                         top: `calc(${(cut / sheetSize.height) * 100}% - 8px)`,
                         height: 16,
                         cursor: 'ns-resize',
+                        touchAction: 'none',
                         border: 'none',
                         background: 'transparent',
                         padding: 0,

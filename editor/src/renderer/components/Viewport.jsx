@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { getCellType, normalizeCellTypeId, getBrushValue } from '../state/projectModel.js';
 import { buildWorldSparseIndex, queryWorldSparseIndex } from '../lib/worldSparseIndex.js';
+import { resolveImageAssetRenderInfo } from '../lib/imageAssets.js';
 import { createObjectSpatialIndex, queryObjectSpatialIndex, rebuildObjectSpatialIndex } from '../lib/objectSpatialIndex.js';
 import {
   getObjectColliderMetrics,
@@ -25,7 +26,7 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
   const imageCacheRef = useRef(new Map());
   const sparseRef = useRef({ world: null, cellTypes: null, index: null });
   const objectIndexRef = useRef({ objects: null, index: createObjectSpatialIndex() });
-  const [canvasSize, setCanvasSize] = useState(0);
+  const [paintRevision, repaint] = React.useReducer(n => n + 1, 0);
   const [hoveredGizmoPart, setHoveredGizmoPart] = useState(null);
 
   const cellSize = 24;
@@ -159,6 +160,23 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
     canvas.width = rect.width;
     canvas.height = rect.height;
 
+    const assetById = new Map((project.assets || []).map(a => [a.id, a]));
+    function drawAsset(id, x, y, width, height) {
+      const { src, frameRect: frame } = resolveImageAssetRenderInfo(assetById, id) || {};
+      if (!src) return false;
+      let image = imageCacheRef.current.get(src);
+      if (!image) {
+        image = new Image();
+        image.onload = repaint;
+        imageCacheRef.current.set(src, image);
+        image.src = src;
+      }
+      if (!image.complete || !image.naturalWidth) return false;
+      if (frame) ctx.drawImage(image, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
+      else ctx.drawImage(image, x, y, width, height);
+      return true;
+    }
+
     const cam = editorState.camera;
     const zoom = cam.zoom;
 
@@ -230,7 +248,6 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
     }
 
     if (drawMinX <= drawMaxX && drawMinY <= drawMaxY) {
-      const assetById = new Map(((project.assets || []).map((a) => [a.id, a])));
       if (sparseRef.current.world !== world || sparseRef.current.cellTypes !== project.cellTypes) {
         sparseRef.current = {
           world,
@@ -259,24 +276,7 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
         for (const entry of entries) {
           const px = entry.x * cellSize;
           const py = entry.y * cellSize;
-          let drawn = false;
-          const imgAssetId = entry.type.imageAssetId;
-          if (imgAssetId) {
-            const asset = assetById.get(imgAssetId);
-            const src = asset && (asset.previewUrl || asset.url || asset.src);
-            if (src) {
-              if (!imageCacheRef.current.has(src)) {
-                const img = new Image();
-                img.src = src;
-                imageCacheRef.current.set(src, img);
-              }
-              const img = imageCacheRef.current.get(src);
-              if (img && img.complete && img.naturalWidth > 0) {
-                ctx.drawImage(img, px, py, cellSize, cellSize);
-                drawn = true;
-              }
-            }
-          }
+          const drawn = drawAsset(entry.type.imageAssetId, px, py, cellSize, cellSize);
           if (!drawn) {
             ctx.fillStyle = entry.type.color || '#475569';
             ctx.fillRect(px, py, cellSize, cellSize);
@@ -317,11 +317,11 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
     }
 
     // Draw origin crosshair at (0,0)
-    {
+    if (editorState.gridVisible) {
       const originX = 0;
       const originY = 0;
       ctx.save();
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.5)';
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
       ctx.lineWidth = 1.5;
       ctx.setLineDash([6, 4]);
       // Horizontal line spanning visible area
@@ -365,7 +365,6 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
 
     // Draw game objects
     if (project.objects) {
-      const assetById = new Map((project.assets || []).map((a) => [a.id, a]));
       const objectLayerOrder = getObjectLayerOrder();
       const objectIndex = ensureObjectIndex(project.objects);
       const objects = queryObjectSpatialIndex(
@@ -393,35 +392,13 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
         const frameId = frameIds.length > 0
           ? frameIds[Math.floor((performance.now() / 1000) * (sprite.fps || 8)) % frameIds.length]
           : sprite.assetId;
-        const asset = frameId ? assetById.get(frameId) : null;
-        const sourceAsset = asset && asset.sourceAssetId ? assetById.get(asset.sourceAssetId) : null;
-        const src = (sourceAsset && (sourceAsset.previewUrl || sourceAsset.url || sourceAsset.src))
-          || (asset && (asset.previewUrl || asset.url || asset.src));
         
         ctx.save();
         ctx.translate(metrics.centerX, metrics.centerY);
         ctx.rotate((rotation * Math.PI) / 180);
         ctx.scale(scaleX, scaleY);
         
-        if (src) {
-          if (!imageCacheRef.current.has(src)) {
-            const img = new Image();
-            img.src = src;
-            imageCacheRef.current.set(src, img);
-          }
-          const img = imageCacheRef.current.get(src);
-          if (img && img.complete && img.naturalWidth > 0) {
-            const rect = asset && asset.frameRect;
-            const drawW = metrics.baseWidth;
-            const drawH = metrics.baseHeight;
-            if (rect && Number.isFinite(rect.x) && Number.isFinite(rect.y) && Number.isFinite(rect.w) && Number.isFinite(rect.h)) {
-              ctx.drawImage(img, rect.x, rect.y, rect.w, rect.h, -drawW / 2, -drawH / 2, drawW, drawH);
-            } else {
-              ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-            }
-            drawn = true;
-          }
-        }
+        drawn = drawAsset(frameId, -metrics.baseWidth / 2, -metrics.baseHeight / 2, metrics.baseWidth, metrics.baseHeight);
         if (!drawn && !isCameraObject) {
           ctx.fillStyle = sprite.color || '#4ade80';
           ctx.fillRect(-(metrics.baseWidth) / 2, -(metrics.baseHeight) / 2, metrics.baseWidth, metrics.baseHeight);
@@ -479,12 +456,13 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
           ctx.restore();
         }
 
-        // Name label
-        ctx.fillStyle = '#fff';
-        ctx.font = '10px sans-serif';
-        ctx.textAlign = 'center';
-        const renderBounds = getObjectRenderBounds(obj);
-        ctx.fillText(obj.name || obj.id, metrics.centerX, (renderBounds ? renderBounds.minY : oy) - 4);
+        if (isSelected || editorState.showLabels) {
+          ctx.fillStyle = '#fff';
+          ctx.font = `${11 / zoom}px system-ui`;
+          ctx.textAlign = 'center';
+          const renderBounds = getObjectRenderBounds(obj);
+          ctx.fillText(obj.name || obj.id, metrics.centerX, (renderBounds ? renderBounds.minY : oy) - 7 / zoom);
+        }
       }
 
       const preview = resolveCameraPreview();
@@ -493,8 +471,8 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
         const top = preview.centerY - (preview.height * 0.5);
         ctx.save();
         ctx.strokeStyle = preview.source === 'camera' ? 'rgba(56, 189, 248, 0.95)' : 'rgba(250, 204, 21, 0.95)';
-        ctx.fillStyle = preview.source === 'camera' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(250, 204, 21, 0.12)';
-        ctx.lineWidth = 2 / zoom;
+        ctx.fillStyle = preview.source === 'camera' ? 'rgba(56, 189, 248, 0.04)' : 'rgba(250, 204, 21, 0.06)';
+        ctx.lineWidth = 1 / zoom;
         ctx.setLineDash([12 / zoom, 8 / zoom]);
         ctx.fillRect(left, top, preview.width, preview.height);
         ctx.strokeRect(left, top, preview.width, preview.height);
@@ -516,7 +494,7 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
         ctx.fillStyle = preview.source === 'camera' ? '#67e8f9' : '#fde68a';
         ctx.font = `${Math.max(10, 12 / zoom)}px sans-serif`;
         ctx.textAlign = 'left';
-        ctx.fillText(`${preview.label} | ${Math.round(preview.width)}x${Math.round(preview.height)}`, left + 8, top + 18);
+        ctx.fillText(`${preview.label} · ${Math.round(preview.width)} × ${Math.round(preview.height)}`, left, top - 9 / zoom);
         ctx.restore();
       }
 
@@ -567,22 +545,14 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
     }
   }
 
-  }, [project, editorState, worldToScreen, screenToCell, canvasSize, hoveredGizmoPart, compareObjectsForRender, ensureObjectIndex, getObjectLayerOrder]);
+  }, [project, editorState, worldToScreen, screenToCell, paintRevision, hoveredGizmoPart, compareObjectsForRender, ensureObjectIndex, getObjectLayerOrder]);
 
   // Resize observer — also triggers a repaint when canvas becomes visible again
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const parent = canvas.parentElement;
-    const observer = new ResizeObserver(() => {
-      const w = parent.clientWidth;
-      const h = parent.clientHeight;
-      if (w > 0 && h > 0) {
-        canvas.width = w;
-        canvas.height = h;
-        setCanvasSize(w + h);
-      }
-    });
+    const observer = new ResizeObserver(repaint);
     observer.observe(parent);
     return () => observer.disconnect();
   }, []);
@@ -882,9 +852,15 @@ export default function Viewport({ project, editorState, onCellPaint, onCellFill
       e.preventDefault();
       const cam = editorState.camera;
       const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-      const newZoom = Math.max(0.25, Math.min(4, cam.zoom * zoomFactor));
+      const newZoom = Math.max(0.1, Math.min(4, cam.zoom * zoomFactor));
       if (onUpdateCamera) {
-        onUpdateCamera({ ...cam, zoom: newZoom });
+        const rect = canvas.getBoundingClientRect();
+        const delta = 1 / cam.zoom - 1 / newZoom;
+        onUpdateCamera({
+          x: cam.x + (e.clientX - rect.left) * delta,
+          y: cam.y + (e.clientY - rect.top) * delta,
+          zoom: newZoom,
+        });
       }
     }
     canvas.addEventListener('wheel', handleWheel, { passive: false });

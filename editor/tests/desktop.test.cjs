@@ -27,11 +27,32 @@ test('Electron saves web packages and builds a standalone desktop game', { timeo
   });
   apps.push(editor);
   const page = await editor.firstWindow();
+  page.on('crash', () => {
+    errors.push('Electron renderer crashed');
+    console.error(errors.at(-1));
+  });
   page.setDefaultTimeout(25000);
   page.on('pageerror', e => { console.error(e); errors.push(e.message); });
   assert.equal(await editor.evaluate(({ app }) => app.isPackaged), !!packaged);
   assert.equal(await page.evaluate(() => window.api?.platform), process.platform);
   await page.getByRole('button', { name: 'Open Ashen Vault' }).first().click();
+
+  await t.test('Browse scenes and select assets with the native renderer', { timeout: 45000 }, async () => {
+    const click = name => page.getByRole('button', { name, exact: true }).click();
+    await click('Scenes');
+    assert.equal(await page.locator('.scene-entry').count(), 4);
+    await click('Select scene Surface Sanctuary');
+    await click('Open scene');
+    await click('Lantern Bearer Preview');
+    await click('Select Sprite Image');
+    await page.getByRole('button', { name: 'Select image Cinder Guard' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('dialog[open]').waitFor({ state: 'detached' });
+    await click('Assets');
+    await page.locator('.audio-waveform rect').first().waitFor();
+    await click('Select audio Hub Theme');
+    await page.locator('.library-detail audio').waitFor();
+  });
 
   // Only replace the OS save picker. The real preload, IPC, filesystem and
   // electron-builder all participate, including in an installed editor.
@@ -40,6 +61,7 @@ test('Electron saves web packages and builds a standalone desktop game', { timeo
   }, filePath);
   const dialog = page.getByRole('dialog', { name: 'Export Project' });
   const begin = async target => {
+    t.diagnostic('Exporting ' + target);
     await page.getByRole('button', { name: 'Export project' }).click();
     await dialog.getByLabel('Target').selectOption(target);
   };
